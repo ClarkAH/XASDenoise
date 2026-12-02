@@ -5,6 +5,7 @@ This module handles interpolation of data onto uniform grids for denoisers
 that require uniformly sampled data.
 """
 
+import warnings
 import numpy as np
 import matplotlib.pyplot as plt
 import numba
@@ -103,7 +104,10 @@ class DataInterpolator:
             raise ValueError(f"Unknown interpolation method: {self.method}")
         
         self.initialized = True
-        
+
+        if self.method is not None and self.method.lower() != 'upsample':
+            self._check_grid_coverage()
+
         if self.verbose > 0:
             print(f"Interpolation initialized using '{self.method}' method")
             print(f"Input grid points: {len(x_warped)}")
@@ -380,6 +384,33 @@ class DataInterpolator:
             (x_uniform[1:] + x_uniform[:-1]) / 2,
             [x_uniform[-1] + df]
         ])
+
+    def _longest_empty_bin_run(self) -> int:
+        """Length of the longest run of consecutive uniform-grid bins containing no input points."""
+        n = len(self.x_uniform)
+        idx = np.digitize(self.x_input, self._get_bin_edges(self.x_uniform)) - 1
+        counts = np.bincount(idx[(idx >= 0) & (idx < n)], minlength=n)
+        longest = run = 0
+        for empty in counts == 0:
+            run = run + 1 if empty else 0
+            longest = max(longest, run)
+        return longest
+
+    def _check_grid_coverage(self, max_empty_run: int = 8) -> None:
+        """
+        Warn when the input points are much sparser than the uniform grid somewhere.
+
+        Long runs of empty bins are filled by interpolating between single noisy samples, which
+        turns the noise into low-frequency features that a denoiser cannot remove (e.g. the
+        rising-edge artefact of the unsoftened k-space warp).
+        """
+        longest = self._longest_empty_bin_run()
+        if longest > max_empty_run:
+            warnings.warn(
+                f"Warped data are much sparser than the interpolation grid in places "
+                f"({longest} consecutive empty grid bins). Noise there is interpolated into "
+                f"low-frequency features that the denoiser cannot remove. For k-space warping, "
+                f"increase kspace_softening_energy (e.g. 30 eV).", RuntimeWarning)
 
     def _get_grid_bin_counts(self) -> np.ndarray:
         """

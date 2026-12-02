@@ -2,6 +2,46 @@
 
 All notable changes to this fork of XASDenoise are listed here.
 
+## [Unreleased] — Softened k-space warping
+
+### Fixed: step artefact at the rising edge with k-space warping
+
+The k-space warp `k = sign(E−E0)·√(0.2625·|E−E0|)` has an infinite slope at the edge, which causes two problems:
+
+1. Points near E0 end up far apart on the warped axis, so most of the uniform grid there is empty. On a 0.08 eV grid, 93% of bins are empty within |k| < 0.5. Those bins are filled by drawing straight lines between single noisy points, which turns the noise into slow, low-frequency wiggles that the denoiser cannot remove.
+2. When the result is mapped back to energy, any leftover error becomes a near-vertical feature at E0.
+
+Together these produce a step-like discontinuity on the rising edge, and it grows with the noise level.
+
+### New option: `kspace_softening_energy` (default **30 eV**)
+
+`'kspace'` warping now uses a smooth version of the transform:
+
+```
+k = sign(ΔE) · √( 0.2625 · ( √(ΔE² + Es²) − Es ) )
+```
+
+- **Near the edge (|ΔE| ≪ Es):** k is proportional to ΔE, so the warp is linear and its slope stays finite.
+- **Far from the edge (|ΔE| ≫ Es):** it matches standard k-space, so EXAFS oscillations still have a near-constant frequency.
+- **Settings:**
+  - `PipelineConfig(kspace_softening_energy=30.0)` is the default.
+  - `0` restores the previous unsoftened warp exactly.
+- **Other warping methods:**
+  - **`'kspace_exafs'`:** with Es > 0, the pre-edge is now linear in energy. Its slope continues smoothly from the softened warp at E0; before, evenly spaced pre-edge points left a kink at the edge.
+  - **`'kspace_exafs_smoothness_xanes'`:** uses the softened warp above the edge.
+- **New warning:** the interpolator now warns (`RuntimeWarning`) when the warped data are much sparser than the uniform grid, meaning more than 8 consecutive empty bins. This catches the condition behind this artefact for any warping method.
+
+**Effect** (synthetic spectrum, Butterworth denoiser, noise σ = 0.02). "Edge" is |E−E0| < 10 eV; "beyond the edge" is |E−E0| > 30 eV.
+
+| Warping | Largest point-to-point jump at the edge | RMS error at the edge | RMS error beyond the edge |
+|---|---|---|---|
+| none | 0.0010 | 0.0042 | 0.0041 |
+| `kspace`, Es = 0 (old) | 0.0481 | 0.0089 | 0.0031 |
+| `kspace`, Es = 30 (new) | 0.0020 | 0.0053 | 0.0030 |
+| `kspace`, Es = 30, `warping_interpolation_method='optimize'` | 0.0010 | 0.0042 | 0.0025 |
+
+Results with k-space warping change: the most near the edge, very little in the EXAFS region.
+
 ## [Unreleased] — 2026-12-02
 
 This release does two things:

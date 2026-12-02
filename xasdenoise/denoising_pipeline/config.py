@@ -40,7 +40,8 @@ class PipelineConfig:
     # Input warping method
     input_warping_method: Optional[str] = None  # None, 'kspace', 'kspace_exafs', 'smoothness', 'kspace_exafs_smoothness_xanes'
     warping_energy: Optional[float] = None  # energy to use for warping
-    
+    kspace_softening_energy: float = 30.0  # eV; k-space warps are ~linear within this energy of the edge (0 = unsoftened sqrt warp)
+
     # Interpolation settings
     output_warping_interpolation: Optional[str] = 'linear'  # 'linear', 'nearest', 'cubic'
     warping_interpolation_method: Optional[str] = 'downsample'  # None, 'downsample', 'upsample', 'same'
@@ -106,7 +107,10 @@ class PipelineConfig:
         
         if self.downsampling_pts <= 0:
             raise ValueError("downsampling_pts must be positive")
-    
+
+        if self.kspace_softening_energy is None or self.kspace_softening_energy < 0:
+            raise ValueError("kspace_softening_energy must be non-negative (0 disables softening)")
+
     def copy(self):
         """Create a deep copy of the configuration."""
         import copy
@@ -146,6 +150,7 @@ class PipelineConfig:
         return {
             'input_warping_method': self.input_warping_method,
             'warping_energy': self.warping_energy,
+            'kspace_softening_energy': self.kspace_softening_energy,
             'output_warping_interpolation': self.output_warping_interpolation,
             'warping_interpolation_method': self.warping_interpolation_method,
             'warping_interpolation_num_points': self.warping_interpolation_num_points,

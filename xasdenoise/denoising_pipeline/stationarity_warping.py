@@ -40,7 +40,8 @@ class DataWarper:
         # Initialize modular components
         self.input_warper = InputWarper(
             method=config.get('input_warping_method'),
-            verbose=self.verbose
+            verbose=self.verbose,
+            kspace_softening_energy=config.get('kspace_softening_energy', 30.0)
         )
         
         self.interpolator = DataInterpolator(

@@ -21,16 +21,25 @@ class InputWarper:
     for improved denoising performance.
     """
     
-    def __init__(self, method: str = 'kspace', verbose: int = 0):
+    def __init__(self, method: str = 'kspace', verbose: int = 0,
+                 kspace_softening_energy: float = 30.0):
         """
         Initialize the input warper.
         
         Args:
             method: Warping method ('kspace', 'smoothness', 'kspace_exafs_smoothness_xanes', etc.)
             verbose: Verbosity level (0=quiet, 1=basic info, 2=detailed with plots)
+            kspace_softening_energy: Softening energy Es (eV) of the k-space warp. Within ~Es of the
+                edge the warp is approximately linear in energy, far from the edge it tends to the
+                standard k = sqrt(0.2625*|E-E0|). Es = 0 gives the unsoftened (singular) k-space warp.
         """
         self.method = method
         self.verbose = verbose
+        if kspace_softening_energy is None:
+            kspace_softening_energy = 0.0
+        if kspace_softening_energy < 0:
+            raise ValueError("kspace_softening_energy must be non-negative")
+        self.kspace_softening_energy = float(kspace_softening_energy)
         
         # State variables
         self.x_original = None
@@ -138,28 +147,49 @@ class InputWarper:
     def _energy_to_wavenumber(self, energy: np.ndarray, edge: float, 
                              mode: Optional[str] = None) -> np.ndarray:
         """
-        Transform energy values to wavenumber (k-space) values.
+        Transform energy values to (softened) wavenumber (k-space) values.
+        
+        The standard transform k = sign(dE) * sqrt(0.2625*|dE|) has an infinite slope at the edge
+        (dk/dE ~ 1/sqrt|dE|). Points near the edge are then spread so far apart in the warped domain
+        that the uniform grid is mostly empty there, noise is interpolated into low-frequency
+        features the denoiser cannot remove, and any residual is mapped back as a step at the edge.
+        With a softening energy Es > 0 the smooth, monotonic transform
+        
+            k = sign(dE) * sqrt(0.2625 * (sqrt(dE^2 + Es^2) - Es))
+        
+        is used instead: approximately linear for |dE| << Es (slope sqrt(0.2625 / (2 Es))) and
+        tending to the standard k-space transform for |dE| >> Es.
         
         Args:
             energy: Array of energy values
             edge: Edge energy
-            mode: Special handling modes ('linear_pre_edge')
+            mode: Special handling modes ('linear_pre_edge': the pre-edge region is linear in energy)
             
         Returns:
             K-space values
         """
         # Calculate energy difference relative to the edge
         dE = energy - edge
+        Es = self.kspace_softening_energy
         
-        # Apply standard k-space transformation
-        k = np.sign(dE) * (np.sqrt(0.2625 * np.abs(dE)))
+        if Es > 0:
+            # Softened k-space transformation (smooth through the edge)
+            k = np.sign(dE) * np.sqrt(0.2625 * (np.sqrt(dE ** 2 + Es ** 2) - Es))
+        else:
+            # Standard k-space transformation
+            k = np.sign(dE) * (np.sqrt(0.2625 * np.abs(dE)))
         
         # Apply special handling for different modes if specified
         if mode == 'linear_pre_edge':
-            # Apply linear transformation to the pre-edge region
             idx_pre = np.where(energy < edge)[0]
             if len(idx_pre) > 0:
-                k[idx_pre] = np.linspace(k[idx_pre].min(), k[idx_pre].max(), len(idx_pre))
+                if Es > 0:
+                    # Linear in energy, continuing the slope of the softened transform at the edge
+                    # (k is odd and linear around the edge, so the join is smooth)
+                    k[idx_pre] = dE[idx_pre] * np.sqrt(0.2625 / (2 * Es))
+                else:
+                    # Unsoftened: evenly spaced pre-edge points
+                    k[idx_pre] = np.linspace(k[idx_pre].min(), k[idx_pre].max(), len(idx_pre))
         
         return k
     
