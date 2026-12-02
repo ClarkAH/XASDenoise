@@ -2,6 +2,90 @@
 
 All notable changes to this fork of XASDenoise are listed here.
 
+## [Unreleased] — Regridding onto user-defined energy grids
+
+New subpackage `xasdenoise.regridding`. It builds energy grids that make sense for XAS analysis and resamples spectra onto them, so that every file in a dataset ends up with exactly the same sampling.
+
+### Energy grids
+- **`xas_grid(e0, e_min, pre_edge_end, pre_edge_step, xanes_end, xanes_step, k_step, k_max | e_max, transition_width)`**
+  - Coarse constant-energy steps in the pre-edge (default 5 eV up to −30 eV).
+  - Fine constant-energy steps through the XANES (default **0.1 eV** up to +50 eV).
+  - Constant k steps in the EXAFS (default 0.05 Å⁻¹).
+  - Step sizes change smoothly over `transition_width` (default 10 eV) instead of jumping. `transition_width=0` gives sharp boundaries, the same as the ProQEXAFS `xnew` grid.
+  - Outside the transitions, each region is exactly constant in energy or exactly constant in k (k-step error about 1e-10).
+- **`suggest_xanes_step(element, edge, purpose='shifts', shift_tolerance=0.5e-3, mono_resolution=1.4e-4, core_width=None)`**
+  - **Broadening:** the edge's core-hole lifetime width (from xraydb) combined with the monochromator resolution. `core_width` overrides the lifetime width, for example about 1 eV for HERFD.
+  - **The broadening depends on the element and shell, not the edge energy.** Ce L3 (5.7 keV) and Pt L3 (11.6 keV) are 3.6 and 5.6 eV broad, against 1.6 eV for Fe K.
+  - **`purpose='features'`:** step = broadening/10, about 10 points across the narrowest feature.
+  - **`purpose='shifts'` (default):** also caps the step so that point estimators of the edge position (half-step energy, energy at fixed μ) lock onto the grid by no more than `shift_tolerance`.
+    - The worst-case locking error is about 0.07·step²/broadening, fitted to simulated edges of 1.6 and 5.5 eV broadening.
+    - Suggested steps at 0.5 meV: Ti K 0.09, Fe K 0.11, Cu K 0.12, Ce L3 0.16, Pt L3 0.20 eV.
+    - At 0.1 meV: Fe K 0.05, Pt L3 0.09 eV.
+  - **Shift-tracking simulation:** raw data at 0.03 eV, 300 spectra, shifts of 0–0.3 eV.
+    - Fitting a reference to data regridded with the default `local_rbf` gives the same shift precision as the raw data at every step from 0.05 to 0.5 eV, with grid-locking below 0.15 meV.
+    - Regridding with plain `linear` interpolation was 1.6–2.7 times less precise, because it discards the oversampled information.
+    - Derivative-maximum estimators are dominated by noise on fine grids.
+- **`soft_kspace_grid(e0, e_min, k_max | e_max, k_step, edge_step=0.1 | softening_energy, min_step=None, plateau=(-20, 40), transition_width=10)`**
+  - **Without `min_step`:** uniform in the softened, reflected k coordinate used for k-space warping. Steps are finest at the edge and grow smoothly on both sides into constant-k steps.
+  - **Limitation without `min_step`:** the edge step and the k step are linked through Es (edge_step = k_step·√(2Es/ETOK)). With a 0.11 eV edge step and 0.05 Å⁻¹ k step, the step is already 0.41 eV at ±5 eV and 0.86 eV at ±20 eV.
+  - **With `min_step` (XANES plateau mode):**
+    - A constant `min_step` across `plateau`.
+    - Outside the plateau, k-space steps on both sides: mirrored, growing steps in the pre-edge, and exactly constant-k in the EXAFS.
+    - Smooth step changes over `transition_width`.
+  - **Fe K shift-tracking test** (0.11 eV minimum step, k up to 14):
+
+    | Grid | Points | Step at −150 / −20 / ±5 / +20 / +100 eV | Half-step locking, edge at E0 / 3 eV away |
+    |---|---|---|---|
+    | `xas_grid` | 940 | 5.0 / 0.11 / 0.11 / 0.11 / 1.95 | 0.67 / 0.60 meV |
+    | `soft_kspace_grid` | 424 | 2.4 / 0.86 / 0.41 / 0.86 / 1.95 | 0.70 / **3.77** meV |
+    | `soft_kspace_grid(min_step=0.11)` | 839 | 2.4 / 0.31 / 0.11 / 0.11 / 1.95 | 0.67 / 0.61 meV |
+- **`grid_from_step_function(step_function, e_min, e_max, e0)`**: builds a grid from any step-size function.
+- **Behaviour common to all grids:**
+  - A point always lies exactly on E0.
+  - The same parameters always produce exactly the same grid.
+  - `grid_info` summarises the steps in each region.
+  - `save_grid` / `load_grid` store a grid in a text file together with its parameters.
+
+### Resampling
+- **`Regridder(energy, new_energy, method=..., mask=...)`**
+  - Builds the resampling once as a sparse weight matrix.
+  - The same matrix is then applied to every time column and every file that shares the original energy axis.
+  - It also propagates point-wise noise exactly (`propagate_noise`) and reports how many original points contribute to each new one (`n_effective`).
+  - Masked points, such as glitches, are excluded.
+  - Target points outside the data range are returned as NaN rather than extrapolated.
+- **`'local_rbf'` (default): localised radial basis functions in overlapping windows, after the ProQEXAFS method.**
+  - **Cubic kernel (the default).** The exact fit is a natural cubic spline. With smoothing, it becomes a smoothing spline that minimises `Σ(y−f)² + ρ·h⁴·∫f''²`. This acts as a low-pass filter with gain `1/(1+(ωh)⁴)`; the linear kernel gives `1/(1+(ωh)²)`. Both responses were checked against measurements to within about 1%.
+  - **`rbf_smoothing_length` sets h in eV.** `'auto'` (the default) uses the local target step, so the oversampled data are averaged down to the target sampling. `None` gives exact interpolation.
+  - **ProQEXAFS behaviour:** `rbf_kernel='linear', rbf_smoothing_length=None` reproduces ProQEXAFS (`Rbf(function='linear', smooth=0)`) to within 1e-12. That is identical to straight-line interpolation, so it does not average noise.
+  - **`rbf_smoothing`:** the raw regularisation, now applied in physical units so every window is smoothed equally.
+- **Other methods:**
+  - `'local_poly'`: local weighted linear or quadratic regression over the target cell.
+  - `'bin'`: average of the points in each target cell.
+  - `'linear'`, `'pchip'` and `'cubic'`.
+- **Spectrum helpers:**
+  - `regrid_spectrum(spectrum, grid, noise=...)` regrids the spectrum together with I0, I1 and background, and carries the masks over.
+  - `regrid_spectra(list, grid)` regrids many files, reusing one operator per distinct energy axis.
+
+```python
+from xasdenoise.regridding import xas_grid, suggest_xanes_step, save_grid, load_grid, regrid_spectra
+
+step = suggest_xanes_step('Fe', 'K')                                   # 0.16 eV for Si(111)
+grid = xas_grid(e0=7112.0, e_min=-150, xanes_step=step, k_max=14)      # define once for the dataset
+save_grid('Fe_K_grid.txt', grid, e0=7112.0, generator='xas_grid', xanes_step=step, k_max=14)
+grid, _ = load_grid('Fe_K_grid.txt')                                   # reuse in later sessions
+regridded = regrid_spectra(spectra, grid)                              # identical sampling for every file
+```
+
+**Benchmark:** synthetic spectrum recorded at 0.03 eV steps with noise σ = 0.02, regridded onto the default `xas_grid` (1008 points). Figures are the RMS error against the true spectrum.
+
+| Method | Pre-edge | Edge/XANES | EXAFS |
+|---|---|---|---|
+| `linear` / ProQEXAFS-equivalent RBF | 0.0134 | 0.0178 | 0.0159 |
+| `local_poly` | 0.0017 | 0.0097 | 0.0018 |
+| `local_rbf`, cubic, `'auto'` (default) | **0.0010** | **0.0063** | **0.0012** |
+
+With no noise, every method's error is below 0.0003, including on a 0.8 eV-wide pre-edge peak. The propagated noise matches repeated simulated runs to within 1%. Building the operator for 32,400 raw points takes about 0.4 s, and applying it to 579 spectra is near-instant.
+
 ## [Unreleased] — Softened k-space warping
 
 ### Fixed: step artefact at the rising edge with k-space warping
