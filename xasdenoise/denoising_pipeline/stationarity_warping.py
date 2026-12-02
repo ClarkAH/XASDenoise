@@ -41,7 +41,8 @@ class DataWarper:
         self.input_warper = InputWarper(
             method=config.get('input_warping_method'),
             verbose=self.verbose,
-            kspace_softening_energy=config.get('kspace_softening_energy', 30.0)
+            kspace_softening_energy=config.get('kspace_softening_energy', 30.0),
+            feature_windows=config.get('warping_feature_windows')
         )
         
         self.interpolator = DataInterpolator(

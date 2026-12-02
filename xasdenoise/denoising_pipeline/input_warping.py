@@ -12,6 +12,14 @@ from typing import Optional, Union
 from scipy.constants import alpha
 
 
+def _ramp(d, boundary, width):
+    """C1 cosine ramp from 0 (d << boundary) to 1 (d >> boundary) over ``width``."""
+    if width <= 0:
+        return (d >= boundary).astype(float)
+    t = np.clip((d - boundary) / width + 0.5, 0.0, 1.0)
+    return 0.5 * (1 - np.cos(np.pi * t))
+
+
 class InputWarper:
     """
     Handles input coordinate warping for XAS data processing.
@@ -22,7 +30,7 @@ class InputWarper:
     """
     
     def __init__(self, method: str = 'kspace', verbose: int = 0,
-                 kspace_softening_energy: float = 30.0):
+                 kspace_softening_energy: float = 30.0, feature_windows=None):
         """
         Initialize the input warper.
         
@@ -32,6 +40,11 @@ class InputWarper:
             kspace_softening_energy: Softening energy Es (eV) of the k-space warp. Within ~Es of the
                 edge the warp is approximately linear in energy, far from the edge it tends to the
                 standard k = sqrt(0.2625*|E-E0|). Es = 0 gives the unsoftened (singular) k-space warp.
+            feature_windows: Optional list of (start, end, boost[, width]) in eV relative to the edge.
+                Inside each window the local stretch of the warp is multiplied by ``boost``, so
+                narrow features there (e.g. pre-edge peaks) are smoothed less by the denoiser,
+                without changing the warp elsewhere. Window edges are blended over ``width``
+                (default 2 eV). Applied on top of any warping method; requires the edge energy.
         """
         self.method = method
         self.verbose = verbose
@@ -40,6 +53,7 @@ class InputWarper:
         if kspace_softening_energy < 0:
             raise ValueError("kspace_softening_energy must be non-negative")
         self.kspace_softening_energy = float(kspace_softening_energy)
+        self.feature_windows = self._validate_feature_windows(feature_windows)
         
         # State variables
         self.x_original = None
@@ -67,6 +81,8 @@ class InputWarper:
         
         # Apply the warping transformation
         self.x_warped = self._apply_warping(x, edge_energy, smoothness)
+        if self.feature_windows:
+            self.x_warped = self._apply_feature_windows(x, self.x_warped, edge_energy)
         self.initialized = True
         
         
@@ -144,6 +160,53 @@ class InputWarper:
         else:
             raise ValueError(f"Unknown warping method: {self.method}")
     
+    @staticmethod
+    def _validate_feature_windows(windows):
+        """Normalise feature windows to a list of (start, end, boost, width) tuples."""
+        if not windows:
+            return []
+        out = []
+        for w in windows:
+            if len(w) not in (3, 4):
+                raise ValueError("feature_windows entries must be (start, end, boost) or (start, end, boost, width)")
+            start, end, boost = float(w[0]), float(w[1]), float(w[2])
+            width = float(w[3]) if len(w) == 4 else 2.0
+            if not start < end:
+                raise ValueError(f"feature window start must be below end, got {w}")
+            if boost <= 0:
+                raise ValueError(f"feature window boost must be positive, got {w}")
+            if width < 0:
+                raise ValueError(f"feature window width must be non-negative, got {w}")
+            out.append((start, end, boost, width))
+        return out
+
+    def stretch_multiplier(self, dE: np.ndarray) -> np.ndarray:
+        """Local stretch multiplier of the feature windows at energies dE relative to the edge."""
+        dE = np.asarray(dE, dtype=float)
+        m = np.ones_like(dE)
+        for start, end, boost, width in self.feature_windows:
+            m += (boost - 1.0) * _ramp(dE, start, width) * (1.0 - _ramp(dE, end, width))
+        return np.maximum(m, 1e-6)
+
+    def _apply_feature_windows(self, x: np.ndarray, x_warped: np.ndarray,
+                               edge_energy: Optional[float]) -> np.ndarray:
+        """
+        Multiply the local increments of the warped coordinate by the feature-window stretch
+        multiplier (evaluated at the interval midpoints). The coordinate at the edge is unchanged
+        and the result remains monotonic.
+        """
+        if edge_energy is None:
+            raise ValueError("feature_windows require the edge energy")
+        order = np.argsort(x, kind='stable')
+        xs, ws = x[order], x_warped[order]
+        mid = 0.5 * (xs[1:] + xs[:-1]) - edge_energy
+        u = np.concatenate([[0.0], np.cumsum(np.diff(ws) * self.stretch_multiplier(mid))])
+        # keep the warped value at the edge unchanged
+        u += np.interp(edge_energy, xs, ws) - np.interp(edge_energy, xs, u)
+        out = np.empty_like(x_warped, dtype=float)
+        out[order] = u
+        return out
+
     def _energy_to_wavenumber(self, energy: np.ndarray, edge: float, 
                              mode: Optional[str] = None) -> np.ndarray:
         """

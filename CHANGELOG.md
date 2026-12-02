@@ -2,6 +2,38 @@
 
 All notable changes to this fork of XASDenoise are listed here.
 
+## [Unreleased] — Feature windows for the denoising warp, vanadium example
+
+### New option: `PipelineConfig(warping_feature_windows=[(start, end, boost[, width]), ...])`
+
+The k-space warp (Es = 30 eV) treats the whole region within about ±30 eV of the edge alike. Narrow features there, such as sharp pre-edge peaks, are therefore smoothed as much as the rising edge. A feature window adds extra warp stretch, meaning less smoothing, only where it is needed:
+
+- **Windows** are given in eV relative to the edge.
+- **Inside a window**, the local stretch of the warp is multiplied by `boost`. Window edges are blended over `width` (default 2 eV), so the warp stays smooth.
+- **Outside the windows**, the warp is unchanged.
+- **It works on top of any warping method** and needs the edge energy. With no windows set, results are identical to before.
+
+**Synthetic test** (1.4 eV-wide pre-edge peak, noise σ = 0.02). RMS errors are against the true spectrum, ×10⁻³.
+
+| Warp | Peak height kept | Pre-edge | Edge | EXAFS |
+|---|---|---|---|---|
+| Es = 30 | 88% | 6.1 | 5.8 | 2.9 |
+| Es = 10 (global alternative) | 98% | 6.4 | 7.6 | 2.9 |
+| Es = 30 + window (−13, −3, ×2) | 99% | 7.4 | 6.1 | 2.9 |
+
+**Measured V2O5 reference with QEXAFS-like noise:**
+- With gentle denoising (Butterworth cutoff 0.05), the peak survives either way.
+- With stronger denoising, which improves the edge and EXAFS, the peak height falls to 86% (cutoff 0.02) without a window, against 97% with a ×2 window. The peak error drops from 0.046 to 0.011.
+
+So the window lets you denoise strongly without biasing pre-edge intensities.
+
+### New example: `examples/example5_regridding_vanadium_oxides.ipynb`
+The example uses measured V K-edge spectra of V foil, VO, V2O3, VO2 and V2O5 from the IXAS XASLIB, downloaded at runtime and not stored in the repository. It shows how to:
+- choose a step with `suggest_xanes_step`, then design, save and reload a plateau grid;
+- regrid all oxides onto that grid and compare edge position and pre-edge peak against oxidation state;
+- denoise with and without a feature window, including a scan of denoising strength;
+- process a simulated QEXAFS V2O5 → VO2 reduction series on the common grid, tracking the edge shift and recovering the V⁵⁺ fraction by linear combination fitting (RMS error 0.018).
+
 ## [Unreleased] — Regridding onto user-defined energy grids
 
 New subpackage `xasdenoise.regridding`. It builds energy grids that make sense for XAS analysis and resamples spectra onto them, so that every file in a dataset ends up with exactly the same sampling.

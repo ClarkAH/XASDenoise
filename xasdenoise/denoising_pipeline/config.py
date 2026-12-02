@@ -41,6 +41,7 @@ class PipelineConfig:
     input_warping_method: Optional[str] = None  # None, 'kspace', 'kspace_exafs', 'smoothness', 'kspace_exafs_smoothness_xanes'
     warping_energy: Optional[float] = None  # energy to use for warping
     kspace_softening_energy: float = 30.0  # eV; k-space warps are ~linear within this energy of the edge (0 = unsoftened sqrt warp)
+    warping_feature_windows: Optional[List[tuple]] = None  # [(start, end, boost[, width]), ...] eV rel. to edge: extra warp stretch (less smoothing) for narrow features, e.g. [(-13, -3, 2.0)] for a pre-edge peak
 
     # Interpolation settings
     output_warping_interpolation: Optional[str] = 'linear'  # 'linear', 'nearest', 'cubic'
@@ -110,6 +111,12 @@ class PipelineConfig:
 
         if self.kspace_softening_energy is None or self.kspace_softening_energy < 0:
             raise ValueError("kspace_softening_energy must be non-negative (0 disables softening)")
+        
+        if self.warping_feature_windows:
+            from .input_warping import InputWarper
+            InputWarper._validate_feature_windows(self.warping_feature_windows)
+            if self.input_warping_method is None:
+                raise ValueError("warping_feature_windows require an input_warping_method (e.g. 'kspace')")
 
     def copy(self):
         """Create a deep copy of the configuration."""
@@ -151,6 +158,7 @@ class PipelineConfig:
             'input_warping_method': self.input_warping_method,
             'warping_energy': self.warping_energy,
             'kspace_softening_energy': self.kspace_softening_energy,
+            'warping_feature_windows': self.warping_feature_windows,
             'output_warping_interpolation': self.output_warping_interpolation,
             'warping_interpolation_method': self.warping_interpolation_method,
             'warping_interpolation_num_points': self.warping_interpolation_num_points,
