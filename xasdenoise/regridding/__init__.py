@@ -17,13 +17,14 @@ Resampling:
 """
 
 from .grids import (ETOK, energy_to_k, k_to_energy, soft_k, soft_k_inverse,
-                    grid_from_step_function, xas_grid, soft_kspace_grid, suggest_xanes_step,
+                    grid_from_step_function, plateau_step_function, step_coordinate,
+                    xas_grid, soft_kspace_grid, suggest_xanes_step,
                     grid_info, save_grid, load_grid)
 from .regrid import Regridder, regrid_spectrum, regrid_spectra
 
 __all__ = [
     'ETOK', 'energy_to_k', 'k_to_energy', 'soft_k', 'soft_k_inverse',
-    'grid_from_step_function', 'xas_grid', 'soft_kspace_grid', 'suggest_xanes_step',
+    'grid_from_step_function', 'plateau_step_function', 'step_coordinate', 'xas_grid', 'soft_kspace_grid', 'suggest_xanes_step',
     'grid_info', 'save_grid', 'load_grid',
     'Regridder', 'regrid_spectrum', 'regrid_spectra',
 ]

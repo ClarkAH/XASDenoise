@@ -13,6 +13,7 @@ Modular components:
 
 - DenoisingProcessor: Perform denoising of the processed data
 - DataPostprocessor: Undo preprocessing steps
+- calibrate_feature_window: boost needed to preserve narrow features in a warping feature window
 """
 
 from .config import PipelineConfig
@@ -24,6 +25,8 @@ from .interpolation import DataInterpolator
 from .denoising import DenoisingProcessor
 from .postprocessing import DataPostprocessor
 from .pipeline import DenoisingPipeline
+from .feature_windows import (calibrate_feature_window, residual_bias_map, find_feature_windows,
+                              optimise_feature_windows)
 
 __all__ = [
     'PipelineConfig',
@@ -35,4 +38,8 @@ __all__ = [
     'DenoisingProcessor',
     'DataPostprocessor',
     'DenoisingPipeline',
+    'calibrate_feature_window',
+    'residual_bias_map',
+    'find_feature_windows',
+    'optimise_feature_windows',
 ]

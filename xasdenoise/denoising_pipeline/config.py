@@ -122,6 +122,48 @@ class PipelineConfig:
         """Create a deep copy of the configuration."""
         import copy
         return copy.deepcopy(self)
+
+    def to_dict(self) -> dict:
+        """Configuration as a JSON-serialisable dict (arrays and tuples become lists)."""
+        from dataclasses import asdict
+        if callable(self.input_warping_method):
+            raise ValueError("A callable input_warping_method cannot be serialised")
+
+        def clean(v):
+            if isinstance(v, np.ndarray):
+                return v.tolist()
+            if isinstance(v, (list, tuple)):
+                return [clean(x) for x in v]
+            if isinstance(v, np.generic):
+                return v.item()
+            return v
+        return {k: clean(v) for k, v in asdict(self).items()}
+
+    def save_json(self, path: str, **extra) -> None:
+        """
+        Save the configuration to a JSON file, e.g. to freeze the processing settings of a dataset.
+
+        Extra keyword arguments (e.g. denoiser name and parameters, energy-grid file, notes) are
+        stored next to the configuration and returned by :meth:`load_json`.
+        """
+        import json
+        with open(path, 'w') as f:
+            json.dump({'pipeline_config': self.to_dict(), **extra}, f, indent=2, default=float)
+
+    @classmethod
+    def load_json(cls, path: str):
+        """Load a configuration saved with :meth:`save_json`. Returns (config, extra)."""
+        import json
+        with open(path, 'r') as f:
+            data = json.load(f)
+        d = data.pop('pipeline_config')
+        if d.get('noise_crop_region') is not None:
+            d['noise_crop_region'] = np.asarray(d['noise_crop_region'])
+        if d.get('interpolation_target_points') is not None:
+            d['interpolation_target_points'] = np.asarray(d['interpolation_target_points'])
+        if d.get('warping_feature_windows'):
+            d['warping_feature_windows'] = [tuple(w) for w in d['warping_feature_windows']]
+        return cls(**d), data
     
     def update(self, **kwargs):
         """Update configuration parameters."""
