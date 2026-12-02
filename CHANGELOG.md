@@ -2,6 +2,31 @@
 
 All notable changes to this fork of XASDenoise are listed here.
 
+## [Unreleased] — Default softening energy 10 eV; tutorial notebooks
+
+### Changed: default `kspace_softening_energy` is now 10 eV (was 30 eV)
+- **What changed:** with the softened k-space warp, the default softening energy is now 10 eV. This gives the region within about ±10 eV of the edge more warped-axis length, so narrow XANES features such as pre-edge peaks are smoothed less by default.
+- **The rising-edge artefact stays suppressed.** Synthetic test from example 6 (σ = 0.02, Butterworth cutoff 0.05):
+
+  | Warp | Largest jump at the edge | Edge RMSE | EXAFS RMSE |
+  |---|---|---|---|
+  | Unsoftened | 0.032 | 0.0084 | 0.0031 |
+  | Es = 10 (new default) | 0.0041 | 0.0074 | 0.0032 |
+  | Es = 30 (old default) | 0.0016 | 0.0054 | 0.0031 |
+
+- **Pre-edge peaks are preserved better without windows.** For the V2O5 peak at cutoff 0.02, the bias without a window falls from −0.102 to −0.036. In the operando example it falls from −0.092 to −0.021 at the start of the series. Feature windows still remove the rest, now with smaller boosts (about ×1.5–2 instead of ×3–4).
+- **Trade-off:** slightly more noise remains across the edge region. Use `kspace_softening_energy=20`–`30` for noisy data where the edge needs stronger smoothing. `0` still gives the old unsoftened warp.
+- **Older figures:** the numbers in the sections below were measured with the previous default of 30 eV.
+
+### New: tutorial notebooks (examples 6–10)
+- **example6:** softened k-space warping and the edge-step baseline option.
+- **example7:** designing energy grids.
+- **example8:** regridding methods.
+- **example9:** feature windows and their calibration.
+- **example10:** finding, optimising and freezing feature windows for operando data.
+
+All five run offline, apart from examples 9 and 10, which download the XASLIB vanadium spectra used in example 5.
+
 ## [Unreleased] — Feature windows for the denoising warp, vanadium example
 
 ### New option: `PipelineConfig(warping_feature_windows=[(start, end, boost[, width]), ...])`
@@ -26,6 +51,33 @@ The k-space warp (Es = 30 eV) treats the whole region within about ±30 eV of th
 - With stronger denoising, which improves the edge and EXAFS, the peak height falls to 86% (cutoff 0.02) without a window, against 97% with a ×2 window. The peak error drops from 0.046 to 0.011.
 
 So the window lets you denoise strongly without biasing pre-edge intensities.
+
+### New: `calibrate_feature_window(energy, edge, window, fwhm, make_denoiser, config=None, baseline=None, target=0.995)`
+- **What it does:** finds the smallest window boost that keeps at least `target` of the height of a peak with the given FWHM. It adds a synthetic peak on top of `baseline` (for example a time-averaged or reference spectrum) and runs the actual configuration and denoiser without noise, so the answer holds for that energy axis, warp, denoiser and settings.
+- **Why it's needed:** the required boost depends on all of these. For the 1.5 eV V2O5 pre-edge peak on a 0.05 eV axis, it gave ×2 at cutoff 0.03, ×2.5 at 0.02 and ×4 at 0.015. In each case the real peak height was then preserved at 100.1–100.5% with no noise.
+- **Peak-maximum consistency** (V2O5 with QEXAFS-like noise, cutoff 0.02, 50 noise realisations; local quadratic fit at the maximum; reference 0.7353):
+
+  | Estimate | Peak maximum |
+  |---|---|
+  | Raw data | 0.7367 ± 0.0122 |
+  | Denoised, no window | 0.6328 ± 0.0053 (−14%) |
+  | Denoised, calibrated ×4 window | 0.7325 ± 0.0093 (within noise of the reference, with less scatter than the raw data) |
+
+- **Recalibrate** whenever the denoiser, its settings, the energy axis or the feature width change.
+
+### New: finding feature windows when the regions are not known in advance
+- **`residual_bias_map(energy, spectra, edge, make_denoiser, config, n_blocks=3)`**
+  - Averages the residuals (raw − denoised) over blocks of scans. The noise averages away and the systematic denoising bias remains.
+  - Returns a z-score per energy point. It needs no reference spectrum and works for evolving operando data, because each residual is taken against its own scan.
+  - A single low-noise reference spectrum can be used instead; the bias is then denoised − reference.
+- **`find_feature_windows(...)`:** turns the regions of significant bias (|z| > 4, or above `bias_tolerance` for a reference) into candidate windows.
+- **`optimise_feature_windows(...)`:** finds the regions, raises each window's boost until its bias is no longer significant, and re-checks the whole searched region. It returns the windows, ready for `PipelineConfig(warping_feature_windows=...)`.
+- **`PipelineConfig.save_json(path, **extra)` / `PipelineConfig.load_json(path)`:** freeze the settings (windows, warping and the rest of the configuration, plus any extra information such as denoiser parameters) and reload them unchanged.
+- **Test:** a simulated operando V2O5 → VO2 → V2O3 series (120 scans, built from measured references with noise).
+  - Optimised on three raw blocks of 30 scans, it found the pre-edge window (+1.5 to +10.2 eV, ×3) and a white-line window (+18.4 to +20.8 eV, ×1.5).
+  - With the frozen settings applied to all scans, the pre-edge maximum error went from −0.042 (−0.092 at the start, −0.006 at the end, so a distorted trend) to +0.001. The scatter was 0.008, against 0.015 for the raw data.
+  - The full-dataset bias map fell from a maximum |z| of 44 to 3.8.
+- **Guidelines:** see `examples/example10_optimising_feature_windows_operando.ipynb`.
 
 ### New example: `examples/example5_regridding_vanadium_oxides.ipynb`
 The example uses measured V K-edge spectra of V foil, VO, V2O3, VO2 and V2O5 from the IXAS XASLIB, downloaded at runtime and not stored in the repository. It shows how to:
@@ -129,7 +181,7 @@ The k-space warp `k = sign(E−E0)·√(0.2625·|E−E0|)` has an infinite slope
 
 Together these produce a step-like discontinuity on the rising edge, and it grows with the noise level.
 
-### New option: `kspace_softening_energy` (default **30 eV**)
+### New option: `kspace_softening_energy` (default **30 eV** at the time; now 10 eV, see above)
 
 `'kspace'` warping now uses a smooth version of the transform:
 
