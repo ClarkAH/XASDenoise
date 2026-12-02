@@ -30,7 +30,7 @@ class InputWarper:
     """
     
     def __init__(self, method: str = 'kspace', verbose: int = 0,
-                 kspace_softening_energy: float = 30.0, feature_windows=None):
+                 kspace_softening_energy: float = 10.0, feature_windows=None):
         """
         Initialize the input warper.
         

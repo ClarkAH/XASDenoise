@@ -410,7 +410,7 @@ class DataInterpolator:
                 f"Warped data are much sparser than the interpolation grid in places "
                 f"({longest} consecutive empty grid bins). Noise there is interpolated into "
                 f"low-frequency features that the denoiser cannot remove. For k-space warping, "
-                f"increase kspace_softening_energy (e.g. 30 eV).", RuntimeWarning)
+                f"increase kspace_softening_energy (default 10 eV; 20-30 eV for noisier data).", RuntimeWarning)
 
     def _get_grid_bin_counts(self) -> np.ndarray:
         """

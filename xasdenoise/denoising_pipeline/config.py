@@ -40,7 +40,7 @@ class PipelineConfig:
     # Input warping method
     input_warping_method: Optional[str] = None  # None, 'kspace', 'kspace_exafs', 'smoothness', 'kspace_exafs_smoothness_xanes'
     warping_energy: Optional[float] = None  # energy to use for warping
-    kspace_softening_energy: float = 30.0  # eV; k-space warps are ~linear within this energy of the edge (0 = unsoftened sqrt warp)
+    kspace_softening_energy: float = 10.0  # eV; k-space warps are ~linear within this energy of the edge (0 = unsoftened sqrt warp)
     warping_feature_windows: Optional[List[tuple]] = None  # [(start, end, boost[, width]), ...] eV rel. to edge: extra warp stretch (less smoothing) for narrow features, e.g. [(-13, -3, 2.0)] for a pre-edge peak
 
     # Interpolation settings
