@@ -340,8 +340,11 @@ class GlitchModelFitting:
             self.glitch_width = abs(width_func(self.popt))
             self.glitch_offset = self.popt[1]
             
-        except RuntimeError as e:
-            # print(f"RuntimeError during fitting with model '{model}': {e}")
+        except (RuntimeError, ValueError) as err:
+            # unsupported model names are a user error and must propagate;
+            # other ValueErrors (e.g. NaNs from a flat window) just mark the fit as failed
+            if isinstance(err, ValueError) and str(err).endswith("is not supported."):
+                raise
             self.fit_error = np.inf  # Assign a high error value to indicate a poor fit
             self.popt = None
             self.y_fit = None
@@ -455,8 +458,8 @@ class GlitchModelFitting:
             float: Combined width of the two Gaussian components, including separation between peaks.
         """
         sigma1 = abs(fit_params[2])
-        sigma2 = abs(fit_params[4])
-        separation = abs(fit_params[1]) + abs(fit_params[3])
+        sigma2 = abs(fit_params[5])
+        separation = abs(fit_params[1]) + abs(fit_params[4])
         width1 = 6 * sigma1 / 2
         width2 = 6 * sigma2 / 2
         return width1 + width2 + separation
@@ -530,8 +533,8 @@ class GlitchModelFitting:
             float: Combined width of the two Lorentzian components, including separation between peaks.
         """
         gamma1 = abs(fit_params[2])
-        gamma2 = abs(fit_params[4])
-        separation = abs(fit_params[1]) + abs(fit_params[3])
+        gamma2 = abs(fit_params[5])
+        separation = abs(fit_params[1]) + abs(fit_params[4])
         width1 = 8 * gamma1 / 2
         width2 = 8 * gamma2 / 2
         return width1 + width2 + separation
@@ -898,6 +901,8 @@ def estimate_glitch_positions(x, y, mask=None, percentile=95, group_glitches=Fal
         y_proc[0] = y_proc[1]
         # y_proc = abs(np.roll(y_proc, 1) - y_proc)
         # y_proc[0] = y_proc[1]
+    else:
+        y_proc = y
         
     # mask regions from glitch detection
     if mask is not None:
@@ -929,7 +934,7 @@ def estimate_glitch_positions(x, y, mask=None, percentile=95, group_glitches=Fal
     #             break
     
     # find glitches close to each other and assume they are the same glitch    
-    if group_glitches:
+    if group_glitches and len(glitch_positions) > 1:
         position_tol = np.min(np.abs(np.diff(np.sort(glitch_positions))))*2    
         glitch_positions_new = []
         glitch_widths_new = []
@@ -955,7 +960,7 @@ def estimate_glitch_positions(x, y, mask=None, percentile=95, group_glitches=Fal
     if mask is not None:
         tmp = np.zeros_like(glitch_positions)
         for idx, glitch in enumerate(glitch_positions):
-            tmp[idx] = np.where(x_notmasked == x[glitch])[0]
+            tmp[idx] = np.where(x_notmasked == x[glitch])[0][0]
         glitch_positions = tmp
      
     return glitch_positions, glitch_widths
@@ -1024,10 +1029,11 @@ def estimate_glitch_mask_fit(x, y, glitch_positions, glitch_widths, glitch_width
         # or use an adaptive window size based on the estimated glitch width
         # this is typically too narrow
         if glitch_fit_window is None:
-            glitch_fit_window = max([100,int(glitch_width)*2])
+            pts = max([100,int(glitch_width)*2])
+        else:
+            pts = glitch_fit_window
 
         # take a window around every peak    
-        pts = glitch_fit_window
         xmin = glitch_pos - pts//2
         xmax = glitch_pos + pts//2
         if xmax >= len(y):
@@ -1258,7 +1264,27 @@ def remove_glitches(x, y, glitch_mask, plot=False, mode='interp'):
     if mode == 'delete':
         y = y[data_mask, :]
         x = x[data_mask]
+    elif np.iscomplexobj(y):
+        # interpolate real and imaginary parts separately (pchip/spline do not support complex data)
+        _, y_real = remove_glitches(x, y.real, glitch_mask, plot=False, mode=mode)
+        _, y_imag = remove_glitches(x, y.imag, glitch_mask, plot=False, mode=mode)
+        y = (y_real + 1j * y_imag).reshape(y.shape)
+    elif y.dtype == bool:
+        # boolean arrays (masks) cannot be interpolated, fill glitch regions with the nearest valid value
+        valid = np.where(data_mask)[0]
+        if len(valid) > 0:
+            nearest = valid[np.clip(np.searchsorted(valid, np.arange(len(x))), 0, len(valid) - 1)]
+            prev = valid[np.clip(np.searchsorted(valid, np.arange(len(x))) - 1, 0, len(valid) - 1)]
+            use_prev = np.abs(x - x[prev]) <= np.abs(x[nearest] - x)
+            nearest = np.where(use_prev, prev, nearest)
+            y = y[nearest, :]
+        else:
+            y = y.copy()
     else:
+        if mode in ('interp_avg', 'spline'):
+            # these modes write into y, copy first to avoid modifying the caller's array
+            y = y.astype(float)
+
         if mode == 'interp_avg':
             # use smoothed and averaged data for interpolation to avoid noise effects
             y_avg = np.mean(y, axis=1)

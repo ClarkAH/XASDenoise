@@ -221,6 +221,12 @@ def estimate_noise(x, y, polyfit_degree=1):
         np.ndarray: Estimated standard deviations of the residuals.
     """
 
+    # handle 1D y by treating it as a single column
+    y = np.asarray(y)
+    is_1d = y.ndim == 1
+    if is_1d:
+        y = y[:, None]
+
     # fit a line on the noise region
     coef = np.polyfit(x, y, deg=polyfit_degree)
     
@@ -230,10 +236,9 @@ def estimate_noise(x, y, polyfit_degree=1):
         model += coef[idx]*x[:,None]**(polyfit_degree - idx)
     
     # deviation between the data and the linear model
-    if y.ndim > 1:
-        std = np.std(y - model,axis=0)
-    else:
-        std = np.std(y - model)
+    std = np.std(y - model, axis=0)
+    if is_1d:
+        std = std[0]
     return std
 
 def estimate_noise_std_sliding_window(x, y, window=21, polyfit_degree=1):

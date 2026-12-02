@@ -77,15 +77,16 @@ def show_nans(spectrum_list):
     else:
         print("No NaNs were found.")
 
-def center_edges(spectrum_list):
+def center_edges(spectrum_list, normalized=None):
     """
     Center the edges of the spectra in the list.
 
     Args:
         spectrum_list (list): List of Spectrum objects.
+        normalized (bool, optional): Whether the spectra are normalized (None: use each spectrum's metadata).
     """
     for data in spectrum_list:
-        preproc.center_edge(data)
+        preproc.center_edge(data, normalized=normalized)
 
 def crop_other_edges(spectrum_list):
     """
@@ -242,7 +243,7 @@ def copy_spectra(spectrum_list):
     """
     return [s.copy() for s in spectrum_list]
 
-def get_spectra(spectrum_list, key=None, value=None, copy=True):
+def get_spectra(spectrum_list, key=None, value=None, copy=True, default=None):
     """
     Retrieve a subset of spectra based on metadata key and value.
 
@@ -251,25 +252,26 @@ def get_spectra(spectrum_list, key=None, value=None, copy=True):
         key (str, optional): Metadata key for filtering (e.g., 'element'). Defaults to None.
         value (str, optional): Metadata value for filtering. Defaults to None.
         copy (bool, optional): Whether to return a copied subset. Defaults to True.
+        default (optional): Value used for spectra whose metadata lacks `key`
+            (e.g. 'Unknown' to match spectra without the key). Defaults to None.
 
     Returns:
         list: Subset of Spectrum objects.
     """
-    metadata_keys = spectrum_list[0].metadata.keys()
-    if key not in metadata_keys:
-        raise ValueError("Please specify a valid key: 'element' or 'name'")
-
     if key is None:
         if copy:
             return [s.copy() for s in spectrum_list]
         else:
             return [s for s in spectrum_list]
+
+    if default is None and spectrum_list and not any(key in s.metadata for s in spectrum_list):
+        raise ValueError(f"Metadata key '{key}' not found in any spectrum. Please specify a valid key, e.g. 'element' or 'name'")
+
+    if copy:
+        filtered_spectra = [s.copy() for s in spectrum_list if s.metadata.get(key, default) == value]
     else:
-        if copy:
-            filtered_spectra = [s.copy() for s in spectrum_list if s.metadata[key] == value]
-        else:
-            filtered_spectra = [s for s in spectrum_list if s.metadata[key] == value]
-        return filtered_spectra
+        filtered_spectra = [s for s in spectrum_list if s.metadata.get(key, default) == value]
+    return filtered_spectra
     
 def filter_spectra_by_element(spectrum_list, element):
     """
@@ -347,7 +349,8 @@ def create_glitch_mask_from_regions(spectrum_list, glitch_regions):
         glitch_regions (dict): Dictionary of glitch regions with start and end indices for each spectrum.
     """
     for spectrum in spectrum_list:
-        spectrum.glitch_mask = None
+        # No glitches -> all-False mask (consistent with XASDatabase.create_glitch_mask_from_metadata)
+        spectrum.glitch_mask = np.zeros_like(spectrum.energy, dtype=bool)
         for key, value in glitch_regions.items():
             if spectrum.metadata['compound'] == key:
                 glitch_mask = artefacts.construct_glitch_mask_from_regions(spectrum.energy, value)

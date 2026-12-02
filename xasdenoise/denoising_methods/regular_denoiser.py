@@ -68,7 +68,7 @@ class RegularDenoiser:
                             "params_bounds": {"h": [0.01, 1.5], "patch_size": [3, 31]}
                                },
         "total_variation_2d": {
-                            "params": {"weight": 1, "max_iter": 200, "eps": 2.0e-6},
+                            "params": {"weight": 1.0, "max_iter": 200, "eps": 2.0e-6},
                             "params_bounds": {"weight": [0.001, 10]}
                                },
         "pca": {
@@ -130,7 +130,7 @@ class RegularDenoiser:
         """
         Clean the model by setting training and prediction attributes to None.
         """
-        for attr in ["x_train", "y_train", "noise_train", "x_predict", "noise_redict"]:
+        for attr in ["x_train", "y_train", "noise_train", "x_predict", "noise_predict"]:
             if hasattr(self, attr):
                 setattr(self, attr, None)
                 
@@ -241,8 +241,12 @@ class RegularDenoiser:
 
 
         if y_reference is not None:
-            y_mean, y_range = np.mean(y_reference, axis=0), np.max(y_reference, axis=0) - np.min(y_reference, axis=0)
-            y_reference_norm = (y_reference - y_mean) / y_range
+            # Normalize the reference with y's statistics so that both live on the same scale
+            if np.ndim(y_reference) == np.ndim(y) and np.shape(y_reference)[1:] == np.shape(y)[1:]:
+                y_reference_norm = (y_reference - y_mean) / y_range
+            else:
+                # reference shape differs from y (e.g. a single reference spectrum for 2D y): use y's global statistics
+                y_reference_norm = (y_reference - np.mean(y_mean)) / np.mean(y_range)
         else:
             y_reference_norm = None
             
@@ -293,13 +297,22 @@ class RegularDenoiser:
             # downsample the training data
             num_samples = np.min([downsampling_pts, len(self.x_train0)]).astype(int)  
             
-            self.x_train0, self.y_train0 = downsample_data(self.x_train0, self.y_train0,
-                                                            method=downsampling_method, 
-                                                            num_samples=num_samples, 
+            # keep the originals so repeated calls don't downsample already downsampled data
+            x_orig, y_orig, y_ref_orig = self.x_train0, self.y_train0, self.y_reference0
+            # downsample the reference consistently with the data (only if it lives on the same grid)
+            y_ref_ds = y_ref_orig if (y_ref_orig is not None and len(y_ref_orig) == len(x_orig)) else None
+            self.x_train0, self.y_train0, y_ref_ds = downsample_data(x_orig, y_orig, y_ref_ds,
+                                                            method=downsampling_method,
+                                                            num_samples=num_samples,
                                                             smoothness=smoothness)
-            
+            if y_ref_ds is not None:
+                self.y_reference0 = y_ref_ds
+
             # denoise the downsampled data
-            y_denoised, y_error, y_noise = self.denoise()
+            try:
+                y_denoised, y_error, y_noise = self.denoise()
+            finally:
+                self.x_train0, self.y_train0, self.y_reference0 = x_orig, y_orig, y_ref_orig
             
         return y_denoised, y_error, y_noise            
             
@@ -405,7 +418,7 @@ class RegularDenoiser:
         from scipy import ndimage
         return ndimage.uniform_filter(y, size=(size_r, size_c))
     
-    def total_variation_2d(self, x, y, weight=1, max_iter=200, eps=2.0e-6):
+    def total_variation_2d(self, x, y, weight=1.0, max_iter=200, eps=2.0e-6):
         """
         Apply 2D Total Variation denoising.
 
@@ -472,9 +485,10 @@ class RegularDenoiser:
             np.ndarray: Denoised signal.
         """
 
+        y_out = np.empty_like(y, dtype=float)
         for t in range(y.shape[1]):
-            y[:, t] = sm.nonparametric.lowess(exog=x, endog=y[:, t], frac=frac, it=it)[:, 1]
-        return y
+            y_out[:, t] = sm.nonparametric.lowess(exog=x, endog=y[:, t], frac=frac, it=it)[:, 1]
+        return y_out
 
     def butterworth(self, x, y, order=3, cutoff=0.025):
         """
@@ -611,7 +625,7 @@ class RegularDenoiser:
             
             return y_denoised
         else:
-            raise('pca denoising requires multiple time instances to work.')
+            raise ValueError('pca denoising requires multiple time instances to work.')
 
     def wavelet(self, x, y, modes=10, modes_to_keep=5, wavelet='db8', determine_cutoff=False):
         """
@@ -827,7 +841,7 @@ class RegularDenoiser:
             
             if denoising_method.__name__.lower() in ['total_variation', 'total_variation_2d', 'robust_pca']:
                 # For TV denoising, we use a fixed set of candidates
-                candidates = np.logspace(np.log(param_bounds[0]), np.log(param_bounds[1]), self.optimize_params_grid_num, dtype=type(param_value))
+                candidates = np.logspace(np.log10(param_bounds[0]), np.log10(param_bounds[1]), self.optimize_params_grid_num, dtype=float)
             else:
                 candidates = np.linspace(param_bounds[0], param_bounds[1], self.optimize_params_grid_num, dtype=type(param_value))
                 
@@ -937,13 +951,17 @@ class RegularDenoiser:
             param_value_plus = int(enforce_bounds(param_value + 1, bounds))
             param_value_minus = int(enforce_bounds(param_value - 1, bounds))
             
+            loss_current = loss_function(param, param_value)
             loss_plus = loss_function(param, param_value_plus)
             loss_minus = loss_function(param, param_value_minus)
-            
-            if loss_plus < loss_minus:
+
+            # only move if the step improves the loss, otherwise stay (converged)
+            if loss_plus < loss_minus and loss_plus < loss_current:
                 new_value = param_value_plus
-            else:
+            elif loss_minus < loss_current:
                 new_value = param_value_minus
+            else:
+                new_value = param_value
             return new_value
         
         def fix_param_type(param_value, original_param_value):
@@ -962,21 +980,24 @@ class RegularDenoiser:
             
         if reference.ndim == 1:
             reference = reference[:, np.newaxis]
-            
+
+        # Store the original parameter values/types (before grid search) for later use
+        original_params = dict(self.params)
+
+        # Step 1: Grid search for initial estimate of all parameters (run once)
+        if verbose:
+            print(f"Initializing with grid search...")
+        self.params = self.optimize_denoiser_params_grid_search(x, y, reference, denoising_method)
+
         for param, param_bounds in self.params_bounds.items():
             if verbose:
                 print(f"Optimizing parameter: {param} = {self.params[param]} with bounds {param_bounds}")
             time_start = time.time()
-            
+
             # Store the original parameter type for later use
-            original_param_value = self.params[param]
+            original_param_value = original_params[param]
             original_param_type = type(original_param_value)
-                        
-            # Step 1: Grid search for initial estimate
-            if verbose:
-                print(f"Initializing with grid search...")
-            self.params = self.optimize_denoiser_params_grid_search(x, y, reference, denoising_method)
-            
+
             # # Set parameter to best found value from grid search
             # if verbose:
             #     print(f"Initial best parameter from grid search: {param} = {self.params[param]}")
@@ -1011,7 +1032,11 @@ class RegularDenoiser:
                 # Add the error to the memory and shift the array by one
                 memory[0] = changes
                 memory = np.roll(memory, 1)
-                
+
+                # Integer search: stop as soon as no neighbouring step improves the loss
+                if original_param_type == int and changes == 0:
+                    break
+
                 # Check convergence
                 if np.mean(memory) < 1e-6:
                     break

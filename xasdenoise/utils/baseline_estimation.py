@@ -75,15 +75,15 @@ def fit_edge_step_not_normalized(x, y, edge, pre_edge_idx, post_edge_idx,
         Compute robust error metrics that are less sensitive to outliers.
         """
         if metric == 'mse':
-            return np.mean(residuals**2)
+            return np.nanmean(residuals**2)
        
         elif metric == 'mad':
             # Median Absolute Deviation - very robust to outliers
-            return np.median(np.abs(residuals - np.median(residuals)))
+            return np.nanmedian(np.abs(residuals - np.nanmedian(residuals)))
         
         elif metric == 'percentile':
             # Use 75th percentile of squared errors to ignore worst outliers
-            return np.percentile(residuals**2, 75)
+            return np.nanpercentile(residuals**2, 75)
         
         else:
             raise ValueError(f"Unknown robust metric: {metric}")
@@ -99,6 +99,16 @@ def fit_edge_step_not_normalized(x, y, edge, pre_edge_idx, post_edge_idx,
     normalise = normalization.NormFit()
     normalise.downsample = downsample
     normalise.e0 = edge
+    
+    # Fall back to default regions (relative to the edge) if no region indices are given
+    if pre_edge_idx is None or len(pre_edge_idx) == 0:
+        pre_edge_idx = np.where(x < edge - 30)[0]
+        if len(pre_edge_idx) == 0:
+            pre_edge_idx = np.arange(max(1, len(x) // 10))
+    if post_edge_idx is None or len(post_edge_idx) == 0:
+        post_edge_idx = np.where(x > edge + 30)[0]
+        if len(post_edge_idx) == 0:
+            post_edge_idx = np.arange(len(x) - max(1, len(x) // 10), len(x))
     
     # Use a rough guess for the pre/post edge fitting parameters
     pre_edge_fit_params = ([x[pre_edge_idx[0]] - edge, 
@@ -116,6 +126,7 @@ def fit_edge_step_not_normalized(x, y, edge, pre_edge_idx, post_edge_idx,
     width = 50
     min_error = np.inf
     edge_shift = 0
+    best_background = None
     
     for width_shift in range(-50,50):
         for edge_shift in range(-20,20):
@@ -140,39 +151,43 @@ def fit_edge_step_not_normalized(x, y, edge, pre_edge_idx, post_edge_idx,
             
             if error < min_error:
                 min_error = error
-                best_width = width + width_shift
-                best_edge_shift = edge + edge_shift
                 best_background = background                
 
+    if best_background is None:
+        raise ValueError("fit_edge_step_not_normalized: could not fit the edge step background "
+                         "(all residuals are NaN, check the input spectrum and pre/post-edge regions).")
     background = best_background
     return background
 
 def fit_edge_step(x, y, edge_guess=None, step_function='tanh', 
-                  robust_fit=False, max_iter=100):
+                  robust_fit=False, max_iter=100, normalized=True):
     """
     Fit a smooth step-like baseline function directly to a normalized XAS spectrum.
     
-    This is a simpler alternative to the complex pre/post-edge fitting approach,
-    suitable for normalized spectra where we expect a step from ~0 to ~1.
+    This is a simpler alternative to the complex pre/post-edge fitting approach.
+    For normalized spectra the step goes from 0 to 1 (amplitude and offset fixed).
+    For non-normalized spectra (normalized=False) the step amplitude and offset are fitted as well.
     
     Args:
         x (np.ndarray): Energy array
-        y (np.ndarray): Normalized spectrum array
+        y (np.ndarray): Spectrum array (normalized unless normalized=False)
         edge_guess (float, optional): Initial guess for edge position. If None, uses midpoint.
         step_function (str): Type of step function to use:
             - 'asymmetric_tanh': Asymmetric tanh transitions
             - 'tanh': Symmetric tanh transition
         robust_fit (bool): Use robust fitting to handle outliers
         max_iter (int): Maximum iterations for fitting
+        normalized (bool): If True (default), the spectrum is assumed to be normalized and the
+            step amplitude and offset are fixed to 1 and 0. If False, they are fitted.
         
     Returns:
         tuple: (baseline, fit_params) where baseline is the fitted step function
                and fit_params contains the fitted parameters
     """
-    def tanh_step(x, x0, width, tmp):
-        return 1 * 0.5 * (1 + np.tanh((x - x0) / width))
+    def tanh_step(x, x0, width, tmp, amplitude=1.0, offset=0.0):
+        return offset + amplitude * 0.5 * (1 + np.tanh((x - x0) / width))
     
-    def asymmetric_step(x, x0, width_left, width_right):
+    def asymmetric_step(x, x0, width_left, width_right, amplitude=1.0, offset=0.0):
         """
         Asymmetric step function that allows different transition rates 
         on the left (pre-edge) and right (post-edge) sides of the edge.
@@ -202,7 +217,7 @@ def fit_edge_step(x, y, edge_guess=None, step_function='tanh',
             right_tanh = 0.5 + 0.5 * np.tanh((x[right_mask] - x0) / width_right)
             result[right_mask] = right_tanh
             
-        return result
+        return offset + amplitude * result
     
     def huber_loss(residuals, delta=1.0):
         """Huber loss function"""
@@ -219,9 +234,15 @@ def fit_edge_step(x, y, edge_guess=None, step_function='tanh',
     else:
         raise ValueError(f"Unknown step function: {step_function}. Use 'asymmetric_tanh'")
     
+    if normalized:
+        # fixed 0 -> 1 step: only the edge position and widths are fitted
+        fit_func = lambda x, x0, w1, w2: step_func(x, x0, w1, w2, 1.0, 0.0)
+    else:
+        fit_func = step_func
+
     def loss_function(params):
         """Loss function for robust fitting"""
-        res = step_func(x, *params) - y
+        res = fit_func(x, *params) - y
         return huber_loss(res, delta=np.std(res))
     
     # Initial parameter guess
@@ -235,12 +256,19 @@ def fit_edge_step(x, y, edge_guess=None, step_function='tanh',
     
     # Initial parameters: [edge_position, width_left, width_right]
     initial_params = [edge_guess, width_guess, width_guess]
-    
     # Parameter bounds
-    bounds = (
-        [x.min(), 0, 0], # Lower bounds: [min_edge, min_width_left, min_width_right]
-        [x.max(), np.inf, np.inf]# Upper bounds
-    )
+    lower, upper = [x.min(), 0, 0], [x.max(), np.inf, np.inf]
+    
+    if not normalized:
+        # Step amplitude and offset guesses from the ends of the spectrum
+        n_end = max(1, len(y) // 10)
+        offset_guess = np.nanmean(y[:n_end])
+        amplitude_guess = np.nanmean(y[-n_end:]) - offset_guess
+        initial_params += [amplitude_guess, offset_guess]
+        lower += [-np.inf, -np.inf]
+        upper += [np.inf, np.inf]
+    
+    bounds = (lower, upper)
     
     if robust_fit:        
         try:
@@ -253,7 +281,7 @@ def fit_edge_step(x, y, edge_guess=None, step_function='tanh',
     else:
         # Standard least squares fitting
         try:
-            fit_params, _ = curve_fit(step_func, x, y, p0=initial_params, 
+            fit_params, _ = curve_fit(fit_func, x, y, p0=initial_params, 
                                     bounds=bounds, maxfev=max_iter)
             success = True
         except:
@@ -265,5 +293,5 @@ def fit_edge_step(x, y, edge_guess=None, step_function='tanh',
         fit_params = initial_params
     
     # Generate baseline
-    baseline = step_func(x, *fit_params)
+    baseline = fit_func(x, *fit_params)
     return baseline

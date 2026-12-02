@@ -274,7 +274,13 @@ class DenoisingPipeline:
     def run_denoising(self, warped_data: Dict[str, Any], 
                       preprocessed_data: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Run the denoising step."""
-        
+
+        # Warped coordinates of the original energy points (used to map the
+        # denoising grid back to energies, e.g. for XANES/EXAFS splitting)
+        x_warped = None
+        if self.warper.config.get('input_warping_method') is not None:
+            x_warped = getattr(self.warper.input_warper, 'x_warped', None)
+
         return self.denoising_processor.process(
             x=warped_data['x'],
             y=warped_data['y'],
@@ -284,7 +290,8 @@ class DenoisingPipeline:
             data_mask=warped_data['data_mask'],
             y_reference=warped_data['y_reference'],
             edge_energy=preprocessed_data['edge_energy'],
-            x_original=preprocessed_data['x']
+            x_original=preprocessed_data['x'],
+            x_warped=x_warped
         )
     
         
@@ -448,6 +455,8 @@ class DenoisingPipeline:
                 # Estimate baseline
                 baseline = baseline_estimation.fit_edge_step(
                     x_data, np.mean(y_denoised, axis=1), edge_energy,
+                    step_function=self.config.baseline_step_func,
+                    normalized=self.config.baseline_data_normalized,
                 )[:, np.newaxis]
             except:
                 baseline = np.zeros_like(y_denoised[:, 0:1])

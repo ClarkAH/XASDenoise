@@ -129,19 +129,20 @@ def show_nans(data):
     """
     return np.isnan(np.sum(data.spectrum))
 
-def center_edge(data):
+def center_edge(data, normalized=None):
     """
     Center the edge of the spectrum on the middle of the absorption edge.
 
     Args:
         data (Spectrum): A Spectrum object containing the spectrum data.
+        normalized (bool, optional): Whether the spectrum is normalized (see estimate_background).
 
     Returns:
         None
     """
 
     # Find the rising edge midpoint from the XAS background
-    background = estimate_background(data, save_background=False)
+    background = estimate_background(data, save_background=False, normalized=normalized)
     if background.ndim == 1:
         background = background[:, np.newaxis]
         
@@ -186,9 +187,9 @@ def find_glitches(data, threshold=95, glitch_matching=True, split_data=False, gl
     x = data.energy
     y = data.time_averaged_spectrum
     I0 = data.time_averaged_I0
-    I1 = data.time_averaged_I1
 
     glitch_mask_best = np.zeros(x.shape[0], dtype=bool)
+    glitch_mask_fit_all = np.zeros(x.shape[0], dtype=bool)
     
     # remove baseline form the absorption spectrum for easier processing
     step_baseline = baseline_estimation.fit_edge_step_not_normalized(x, y, data.edge, data.pre_edge_region_indices, data.post_edge_region_indices)
@@ -201,7 +202,7 @@ def find_glitches(data, threshold=95, glitch_matching=True, split_data=False, gl
         
         # crop = data.post_edge_region_indices
         crop_exafs = np.where(x > (data.first_maxima_after_edge+20))[0]
-        crop_arr  [crop_xanes, crop_exafs]
+        crop_arr = [crop_xanes, crop_exafs]
     else:
         # no crop, take all data
         crop_arr = [np.ones_like(x, dtype=bool)]
@@ -228,9 +229,14 @@ def find_glitches(data, threshold=95, glitch_matching=True, split_data=False, gl
             # combine both glitch masks into one
             # glitch_mask_best[glitch_mask_fit] = True
             # overwrite (but keep the edges, fitting does not deal well at the edge regions)
-            glitch_mask_best = glitch_mask_fit
-            glitch_mask_best[:100] = glitch_mask[:100] | glitch_mask_fit[:100]
-            glitch_mask_best[-100:] = glitch_mask[-100:] | glitch_mask_fit[-100:]
+            glitch_mask_fit = glitch_mask_fit.copy()
+            glitch_mask_fit[:100] = glitch_mask[:100] | glitch_mask_fit[:100]
+            glitch_mask_fit[-100:] = glitch_mask[-100:] | glitch_mask_fit[-100:]
+            # accumulate the refined masks over all regions
+            glitch_mask_fit_all |= glitch_mask_fit
+    
+    if glitch_refinement_fit:
+        glitch_mask_best = glitch_mask_fit_all
     
     # exclude region close to the edge
     exclude = (x > data.first_minima_before_edge) * (x < (data.first_maxima_after_edge+20))
@@ -250,7 +256,7 @@ def find_glitches(data, threshold=95, glitch_matching=True, split_data=False, gl
         plt.xlabel('Energy (eV)')
         plt.legend()
         plt.subplot(2,1,2)
-        x_removed, y_removed= artefacts.remove_glitches(x, y, glitch_mask_best, plot=False, mode='interp', crop=True)
+        x_removed, y_removed= artefacts.remove_glitches(x, y, glitch_mask_best, plot=False, mode='interp')
         plt.plot(x_removed, y_removed, label='deglitched spectrum')
         plt.xlabel('Energy (eV)')
         plt.legend()
@@ -296,9 +302,9 @@ def remove_glitches(data, glitch_mask0, glitch_fill='interp', exclude_edge=False
     if crop_edges:
         # crop data by deleting energy indices
         if np.sum(glitch_mask_tmp) > 0:
-            data_mask = ~glitch_mask_tmp
             data.delete_energy_indices(glitch_mask_tmp)            
-            glitch_mask = data.glitch_mask
+            # keep the caller's (edge-excluded) glitch mask, trimmed consistently with the deletion
+            glitch_mask = glitch_mask[~glitch_mask_tmp]
                     
     # perform glitch removal/interpolation        
     if glitch_mask is not None and np.sum(glitch_mask) > 0:     
@@ -325,9 +331,13 @@ def normalize_spectrum(data, reference=None, fitting_funcs=['1','V'], fit_indivi
 
     Args:
         data (Spectrum): A Spectrum object containing the spectrum data.
-        reference (Spectrum): A reference Spectrum object for normalization.
+        reference (Spectrum): A reference Spectrum object for normalization. If given, the pre/post-edge
+            fits are made on the reference and the resulting normalization is applied to the data.
         fitting_funcs (list, optional): A list of fitting functions for the pre-edge and post-edge regions.
-        fit_individual (bool, optional): If True, fits each time instance individually.
+        fit_individual (bool, optional): If True, each spectrum (time instance) is normalized with its own
+            pre/post-edge fits (e.g. for large datasets of individual spectra). If False, the pre/post-edge
+            fits are made once on the average spectrum (of the reference, if given) and the same
+            normalization polynomials are applied to all spectra.
         downsample (int, optional): The downsampling factor for normalization.
 
     Returns:
@@ -344,6 +354,14 @@ def normalize_spectrum(data, reference=None, fitting_funcs=['1','V'], fit_indivi
 
     if reference is not None:
         y_ref = reference.spectrum
+        if y_ref.ndim == 1:
+            y_ref = y_ref[:, np.newaxis]
+        if y_ref.shape[1] != y.shape[1]:
+            # reference does not have matching time instances, use its time-averaged spectrum for every instance
+            print(f"Reference has {y_ref.shape[1]} time instances but data has {y.shape[1]}, using the time-averaged reference.")
+            y_ref = np.repeat(np.mean(y_ref, axis=1, keepdims=True), y.shape[1], axis=1)
+        # the average spectrum used for the fits comes from the reference
+        y_fit = np.mean(y_ref, axis=1)
     else:
         y_ref = y
 
@@ -365,6 +383,8 @@ def normalize_spectrum(data, reference=None, fitting_funcs=['1','V'], fit_indivi
 
         edge_step = np.zeros(y.shape[1])
         normalization_params = []
+        # write into a copy so the caller's input array is not modified in place
+        data.spectrum = np.array(y, dtype=np.result_type(y.dtype, float))
         
         for time in range(y.shape[1]):
             data.spectrum[:, time], edge_step[time] = normalise.norm(
@@ -398,6 +418,7 @@ def normalize_spectrum(data, reference=None, fitting_funcs=['1','V'], fit_indivi
             'edge_step': edge_step,
             'fit_individual': False
         }
+    data.metadata['normalized'] = True
     
     # data.edge_step = edge_step
     
@@ -426,13 +447,17 @@ def undo_spectrum_normalization(data):
     normalizer = normalization.NormFit()
     spectrum = normalizer.undo_normalization(data.energy, data.spectrum, data.metadata['normalization_params'])
     data.spectrum = spectrum
+    data.metadata['normalized'] = False
     
-def estimate_background(data, save_background=True):
+def estimate_background(data, save_background=True, normalized=None):
     """
     Estimate the background of an XAS spectrum using pre-edge and post-edge fits.
 
     Args:
         data (Spectrum): A Spectrum object containing the spectrum data.
+        normalized (bool, optional): Whether the spectrum is normalized. If True, the edge step
+            is fixed to go from 0 to 1; if False, the step amplitude and offset are fitted.
+            If None, uses data.metadata['normalized'] (set by normalize_spectrum), defaulting to True.
         
     Returns:
         np.ndarray: Estimated background for the spectrum.
@@ -454,8 +479,10 @@ def estimate_background(data, save_background=True):
     #                                                               pre_edge_idx, post_edge_idx, 
     #                                                               fitting_funcs)
     
-    # TODO: here it is assumed that the spectrum is normalized
-    background = baseline_estimation.fit_edge_step(x_fit, y_fit, edge, robust_fit=False, step_function=edge_step_func)
+    if normalized is None:
+        normalized = bool(data.metadata.get('normalized', True))
+    background = baseline_estimation.fit_edge_step(x_fit, y_fit, edge, robust_fit=False,
+                                                   step_function=edge_step_func, normalized=normalized)
     
     if save_background:
         data.background = background

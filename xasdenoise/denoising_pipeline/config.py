@@ -23,6 +23,7 @@ class PipelineConfig:
     data_baseline_removal: Optional[str] = None  # None, 'step', 'step_not_normalized', 'poly', 'smooth'
     baseline_fitting_funcs: List[str] = field(default_factory=lambda: ['1', '1'])  # fitting functions for pre/post edge when using data_baseline_removal='step_not_normalized'
     baseline_step_func: str = 'tanh'  # 'tanh', 'asymmetric_tanh' # step function when using data_baseline_removal='step'
+    baseline_data_normalized: bool = True  # data_baseline_removal='step': True fixes the step to 0->1 (normalized data), False also fits step amplitude and offset
     
     # Noise estimation settings
     noise_estimation_mode: int = 1
@@ -37,7 +38,7 @@ class PipelineConfig:
     
     # ============ Warping Parameters ============
     # Input warping method
-    input_warping_method: Optional[str] = None  # None, 'kspace', 'smoothness', 'kspace_exafs_smoothness_xanes'
+    input_warping_method: Optional[str] = None  # None, 'kspace', 'kspace_exafs', 'smoothness', 'kspace_exafs_smoothness_xanes'
     warping_energy: Optional[float] = None  # energy to use for warping
     
     # Interpolation settings
@@ -85,7 +86,7 @@ class PipelineConfig:
             raise ValueError(f"data_baseline_removal must be one of {valid_baseline_methods}")
         
         # Validate warping method
-        valid_warping_methods = [None, 'kspace', 'smoothness', 'kspace_exafs_smoothness_xanes', 'log']
+        valid_warping_methods = [None, 'kspace', 'kspace_exafs', 'smoothness', 'kspace_exafs_smoothness_xanes']
         if callable(self.input_warping_method):
             pass  # Custom callable provided
         elif self.input_warping_method not in valid_warping_methods:
@@ -128,6 +129,7 @@ class PipelineConfig:
             'baseline_removal': self.data_baseline_removal,
             'baseline_fitting_funcs': self.baseline_fitting_funcs,
             'baseline_step_func': self.baseline_step_func,
+            'baseline_data_normalized': self.baseline_data_normalized,
             'noise_estimation_mode': self.noise_estimation_mode,
             'noise_crop_region': self.noise_crop_region,
             'noise_window': self.noise_window,
@@ -159,10 +161,11 @@ class PipelineConfig:
             'smoothness_downsampling_method': self.smoothness_downsampling_method,
             'smoothness_use_simple_denoiser': self.smoothness_use_simple_denoiser,
             'data_downsampling_method': self.data_downsampling_method,
+            'downsampling_pts': self.downsampling_pts,
             'values_in_ev': self.values_in_ev,
             'verbose': self.verbose
         }
-    
+
     def get_denoising_config(self):
         """Get configuration subset for denoising stage."""
         return {

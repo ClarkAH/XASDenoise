@@ -179,8 +179,24 @@ def _load_from_csv(path):
     """
     
     try:
-        df = pd.read_csv(path,  sep=r'\s+',  # Use whitespace as the delimiter
+        # inspect the first data line to detect the delimiter (comma or whitespace) and whether a header row exists
+        sep, header = r'\s+', 0
+        with open(path, 'r') as file:
+            for line in file:
+                line = line.split('#', 1)[0].strip()
+                if not line:
+                    continue
+                sep = ',' if ',' in line else r'\s+'
+                tokens = line.split(',') if sep == ',' else line.split()
+                try:
+                    [float(token) for token in tokens]
+                    header = None  # first row is numeric, there is no header
+                except ValueError:
+                    header = 0
+                break
+        df = pd.read_csv(path,  sep=sep,  # comma or whitespace delimiter
                                 comment='#',  # Skip comment lines starting with '#'
+                                header=header,
                                 # delimiter='\t',
                                 )
         energy = df.values[:, 0]
@@ -281,13 +297,17 @@ def save_spectra_to_h5(spectra, filename, element=None):
         filename (str): Name of the HDF5 file for storage.
         element (str, optional): Element to filter and save. Defaults to None.
     """
-    os.makedirs(os.path.dirname(filename), exist_ok=True)
+    if os.path.dirname(filename):
+        os.makedirs(os.path.dirname(filename), exist_ok=True)
     
     # check if spectra is a list
     if not isinstance(spectra, list):
         spectra = [spectra]
         
-    with h5py.File(filename, 'w') as h5file:
+    # when updating a single element keep the other spectra already stored in the file
+    mode = 'a' if element is not None else 'w'
+    written_groups = set()
+    with h5py.File(filename, mode) as h5file:
         for i, spectrum in enumerate(spectra):
             spectrum_element = spectrum.metadata.get('element', None)
             if element is not None and spectrum_element != element:
@@ -298,6 +318,13 @@ def save_spectra_to_h5(spectra, filename, element=None):
                 group_name = f'spectrum_{spectrum_compound}'
             else:
                 group_name = f'spectrum_{i}'
+            
+            # make the group name unique if it was already used in this call (e.g. duplicate compound names)
+            base_name, n = group_name, 1
+            while group_name in written_groups:
+                group_name = f'{base_name}_{n}'
+                n += 1
+            written_groups.add(group_name)
                 
             if group_name in h5file:
                 del h5file[group_name]  # Remove existing group for clean saving

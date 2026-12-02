@@ -209,16 +209,17 @@ class GPDenoiser:
         """
         
         # Set CUDA device BEFORE any torch.cuda calls to prevent GPU 0 initialization
-        if TORCH_AVAILABLE and self.gpu_index is not None and self.gpu_index >= 0:
+        valid_gpu_index = self.gpu_index is not None and self.gpu_index >= 0
+        if TORCH_AVAILABLE and valid_gpu_index:
             try:
-                self.gpu_device = torch.cuda.set_device(self.gpu_index)
+                torch.cuda.set_device(self.gpu_index)  # returns None, so don't store its result
             except Exception:
                 pass
-        
+
         if self.use_gpu:
             # Prefer CUDA, else Apple MPS
             if TORCH_AVAILABLE and torch.cuda.is_available():
-                self.device = self.gpu_device if isinstance(self.gpu_device, torch.device) else torch.device(f"cuda:{self.gpu_index}")
+                self.device = torch.device(f"cuda:{self.gpu_index}") if valid_gpu_index else torch.device("cuda")
             elif TORCH_AVAILABLE and MPS_AVAILABLE:
                 self.device = torch.device("mps")
                 # Force float32 on MPS for compatibility/perf
@@ -227,6 +228,7 @@ class GPDenoiser:
                 self.device = torch.device("cpu")
         else:
             self.device = torch.device("cpu")
+        self.gpu_device = self.device
 
     def _clean_gpu_memory(self):
         """
@@ -237,7 +239,7 @@ class GPDenoiser:
             if self.device.type == 'cuda' and torch.cuda.is_available():
                 try:
                     # Delete class attributes that might hold GPU memory
-                    for attr in ["x_train", "y_train", "noise_train", "x_predict", "noise_redict", 
+                    for attr in ["x_train", "y_train", "noise_train", "x_predict", "noise_predict",
                                  "model", "models", "likelihood", "likelihoods"]:
                         if hasattr(self, attr):
                             setattr(self, attr, None)
@@ -256,7 +258,7 @@ class GPDenoiser:
             elif self.device.type == 'mps' and MPS_AVAILABLE:
                 # No explicit cache clear API for MPS; drop references and GC
                 try:
-                    for attr in ["x_train", "y_train", "noise_train", "x_predict", "noise_redict", 
+                    for attr in ["x_train", "y_train", "noise_train", "x_predict", "noise_predict",
                                  "model", "models", "likelihood", "likelihoods"]:
                         if hasattr(self, attr):
                             setattr(self, attr, None)
@@ -348,11 +350,7 @@ class GPDenoiser:
         
         x = self.x_train
         x = torch.sort(x).values  # Ensure x is sorted
-        x_range = x.max() - x.min()
-        x_spacing = torch.mean(torch.diff(x))
-        # Larger lengthscale for smooth functions
-        lengthscale_guess = max(x_range * 0.1, x_spacing * 5)
-        
+
         # Compute the median pairwise Euclidean distance for lengthscale estimation.
         try: x = x.numpy()
         except: x = x.cpu().numpy()
@@ -390,7 +388,7 @@ class GPDenoiser:
                     
         elif self.num_kernels > 1:
             if type(lengthscale) is not list or self.num_kernels != len(lengthscale):
-                Warning("Number of lengthscale values must match the number of kernels. Setting lengthscale as a list with value number equal to num_kernel")
+                warnings.warn("Number of lengthscale values must match the number of kernels. Setting lengthscale as a list with value number equal to num_kernel")
                 lengthscale = [lengthscale] * self.num_kernels
             
             if hasattr(self.model.covar_module, "kernels"):
@@ -853,11 +851,16 @@ class GPDenoiser:
                 state = self._get_current_state()
                 self.training_iter = self.refine_downsampled_estimate_iters
                 self.refine_noise_estimate = False
-                try:        
+                # keep the lengthscale learned on the downsampled data instead of re-estimating it
+                self.estimate_lengthscale = False
+                try:
                     y_denoised, y_error, y_noise = self.denoise()
-                except:
-                    self.use_gpu = False            
-                    y_denoised, y_error, y_noise = self.denoise()        
+                except RuntimeError as e:  # includes torch.cuda.OutOfMemoryError
+                    if not self.use_gpu:
+                        raise
+                    print(f'GP refinement failed on GPU ({e}). Falling back to CPU.')
+                    self.use_gpu = False
+                    y_denoised, y_error, y_noise = self.denoise()
                 self.restore_state(state)
         
         return y_denoised, y_error, y_noise
@@ -947,8 +950,10 @@ class GPDenoiser:
     def _denoise_with_windows_sequential(self, window_size, overlap_factor, state0):
         """Original sequential window processing method."""
         # Calculate number of windows
-        effective_step = window_size / overlap_factor
-        window_num = int(np.ceil((len(self.x_predict) - window_size) / effective_step)) + 1
+        # Use the same (integer) step for counting windows and cropping so the last window reaches the end
+        n_predict = len(self.x_predict)
+        step_size = max(1, int(window_size / overlap_factor))
+        window_num = max(1, int(np.ceil((n_predict - window_size) / step_size)) + 1)
 
         # Arrays to store the stitched output
         y_stitched = np.zeros([self.x_predict.shape[0], self.y_train0.shape[1]])
@@ -961,12 +966,13 @@ class GPDenoiser:
             print(f'GP denoising with windows. Using window size of {window_size}. Window {n+1}/{window_num}')
 
             # Define crop region for the current window
-            step_size = int(window_size / overlap_factor)
             crop_start = n * step_size
             crop_end = crop_start + window_size
 
             crop_start = int(max(crop_start, 0))
-            crop_end = int(min(crop_end, len(self.x_predict)))
+            crop_end = int(min(crop_end, n_predict))
+            if crop_start >= crop_end:
+                break
             crop = slice(crop_start, crop_end)
                 
             state = self._get_current_state()
@@ -1020,17 +1026,19 @@ class GPDenoiser:
             y_stitched, error_stitched, noise_stitched = self.denormalize(y_stitched, error_stitched, noise_stitched)
 
         # Fill gaps in y_stitched, noise_stitched, and error_stitched using interpolation
-        missing_mask = weights == 0
+        # (all columns share the same window coverage, so use a 1D mask over energy rows)
+        missing_mask = weights[:, 0] == 0
         if missing_mask.any():
-            x_valid = self.x_predict[~missing_mask].cpu().numpy()
-            x_missing = self.x_predict[missing_mask].cpu().numpy()
+            x_predict_np = self.x_predict.cpu().numpy() if torch.is_tensor(self.x_predict) else np.asarray(self.x_predict)
+            x_valid = x_predict_np[~missing_mask]
+            x_missing = x_predict_np[missing_mask]
 
-            # Interpolation for each stitched array
-            f_y = interp1d(x_valid, y_stitched[~missing_mask, :], kind='slinear', 
+            # Interpolation for each stitched array (along the energy axis)
+            f_y = interp1d(x_valid, y_stitched[~missing_mask, :], kind='slinear', axis=0,
                         fill_value=(y_stitched[~missing_mask, :][0], y_stitched[~missing_mask, :][-1]), bounds_error=False)
-            f_noise = interp1d(x_valid, noise_stitched[~missing_mask, :], kind='slinear', 
+            f_noise = interp1d(x_valid, noise_stitched[~missing_mask, :], kind='slinear', axis=0,
                             fill_value=(noise_stitched[~missing_mask, :][0], noise_stitched[~missing_mask, :][-1]), bounds_error=False)
-            f_error = interp1d(x_valid, error_stitched[~missing_mask, :], kind='slinear', 
+            f_error = interp1d(x_valid, error_stitched[~missing_mask, :], kind='slinear', axis=0,
                             fill_value=(error_stitched[~missing_mask, :][0], error_stitched[~missing_mask, :][-1]), bounds_error=False)
 
             y_stitched[missing_mask, :] = f_y(x_missing)
@@ -1080,9 +1088,11 @@ class GPDenoiser:
         window_size = 10
         lower_bound = 0.67 # for N = 10 for rmse
 
+        half_window = window_size // 2
         for i in range(n_points):
-            start_idx = i
-            end_idx = i + window_size
+            # centred window, shifted inwards at the edges so it keeps window_size points
+            start_idx = min(max(0, i - half_window), max(0, n_points - window_size))
+            end_idx = min(n_points, start_idx + window_size)
             window_residuals = residuals[start_idx:end_idx]
             
             if window_method == 'rms':

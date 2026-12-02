@@ -4,7 +4,7 @@ Functions used for XAS spectrum normalization by fitting pre-edge and post-edge 
 
 import numpy as np
 from scipy.optimize import curve_fit
-from scipy.interpolate import LSQUnivariateSpline
+from scipy.interpolate import LSQUnivariateSpline, BSpline
 
 
 class Polynomials:
@@ -189,6 +189,23 @@ class NormFit:
         dataY_edge_fit, popt = self.regression(dataX_edge, dataY_edge, dataX_fit, p0)
         return dataY_edge_fit, popt
 
+    # mapping of accepted fitting function names to canonical names (shared by regression and reconstruct_fit)
+    _FUNC_NAMES = {'0': '0', '0.0': '0', '1': '1', '1.0': '1', '2': '2', '2.0': '2',
+                   '3': '3', '3.0': '3', '4': '4', '4.0': '4', 'CS': 'CS', 'V': 'V'}
+
+    @classmethod
+    def _canonical_func(cls, fit_func):
+        """
+        Map a fitting function name to its canonical name.
+
+        Raises:
+            ValueError: If the fitting function name is unknown.
+        """
+        name = str(fit_func).strip()
+        if name not in cls._FUNC_NAMES:
+            raise ValueError(f"Unknown fitting function '{fit_func}'. Valid options: {sorted(set(cls._FUNC_NAMES.values()))}")
+        return cls._FUNC_NAMES[name]
+
     def regression(self, xregion, yregion, x, p0=None):
         """
         Perform regression to fit data using specified polynomial.
@@ -202,28 +219,28 @@ class NormFit:
         Returns:
             tuple: Fitted Y values and optimized parameters.
         """
-        
-        if (self.functional == '0') or (self.functional == '0.0'):
+        functional = self._canonical_func(self.functional)
+        if functional == '0':
             p0 = np.ones(1) if p0 is None or len(p0) != 1 else p0
             popt, _ = curve_fit(Polynomials.constant, xregion, yregion, p0=p0)#, ftol=0.5, xtol=0.5)
             yfit = Polynomials.constant(x, *popt)
-        elif (self.functional == '1') or (self.functional == '1.0'):
+        elif functional == '1':
             p0 = np.ones(2) if p0 is None or len(p0) != 2 else p0
             popt, _ = curve_fit(Polynomials.linear, xregion, yregion, p0=p0)#, ftol=0.5, xtol=0.5)
             yfit = Polynomials.linear(x, *popt)
-        elif (self.functional == '2') or (self.functional == '2.0'):
+        elif functional == '2':
             p0 = np.ones(3) if p0 is None or len(p0) != 3 else p0
             popt, _ = curve_fit(Polynomials.quadratic, xregion, yregion, p0=p0)#, ftol=0.5, xtol=0.5)
             yfit = Polynomials.quadratic(x, *popt)
-        elif (self.functional == '3') or (self.functional == '3.0'):
+        elif functional == '3':
             p0 = np.ones(4) if p0 is None or len(p0) != 4 else p0
             popt, _ = curve_fit(Polynomials.cubic, xregion, yregion, p0=p0)#, ftol=0.5, xtol=0.5)
             yfit = Polynomials.cubic(x, *popt)
-        elif (self.functional == '4') or (self.functional == '4.0'):
+        elif functional == '4':
             p0 = np.ones(5) if p0 is None or len(p0) != 5 else p0
             popt, _ = curve_fit(Polynomials.quartic, xregion, yregion, p0=p0)#, ftol=0.5, xtol=0.5)
             yfit = Polynomials.quartic(x, *popt)
-        elif self.functional == 'CS':
+        elif functional == 'CS':
             # Fit a smoothing spline
             knots = np.linspace(xregion.min(), xregion.max(), num=self.knots)  # Adjust number of knots
             spline = LSQUnivariateSpline(xregion, yregion, knots[1:-1])  # Adjust scaling of `s`
@@ -232,10 +249,13 @@ class NormFit:
             # spline_knots = np.linspace(0, len(xregion) - 1, 10).astype(int)
             # cubic_spline = CubicSpline(xregion[spline_knots], yregion[spline_knots])
             # yfit = cubic_spline(x)
-            popt = np.zeros(1)
+            # store the full B-spline representation (knot vector followed by coefficients, k=3)
+            # so that the fit can be reconstructed by reconstruct_fit()
+            inner_knots = spline.get_knots()
+            t = np.concatenate([[inner_knots[0]] * 3, inner_knots, [inner_knots[-1]] * 3])
+            popt = np.concatenate([t, spline.get_coeffs()[:len(t) - 4]])
 
-        # elif self.functional == 'V':
-        else:
+        else:  # functional == 'V'
             p0 = np.ones(3) if p0 is None or len(p0) != 3 else p0
             popt, _ = curve_fit(Polynomials.victoreen, xregion, yregion, p0=p0)#, ftol=0.5, xtol=0.5)
             yfit = Polynomials.victoreen(x, *popt)
@@ -297,21 +317,24 @@ class NormFit:
         Returns:
             np.ndarray: Reconstructed fit values.
         """
-        if fit_func in ['0', '0.0']:
+        fit_func = self._canonical_func(fit_func)
+        if fit_func == '0':
             return Polynomials.constant(x, *fit_params)
-        elif fit_func in ['1', '1.0']:
+        elif fit_func == '1':
             return Polynomials.linear(x, *fit_params)
-        elif fit_func in ['2', '2.0']:
+        elif fit_func == '2':
             return Polynomials.quadratic(x, *fit_params)
-        elif fit_func in ['3', '3.0']:
+        elif fit_func == '3':
             return Polynomials.cubic(x, *fit_params)
-        elif fit_func in ['4', '4.0']:
+        elif fit_func == '4':
             return Polynomials.quartic(x, *fit_params)
-        elif fit_func == 'V':
+        elif fit_func == 'CS':
+            # fit_params holds the knot vector followed by the coefficients of a cubic B-spline
+            fit_params = np.asarray(fit_params)
+            n_t = (len(fit_params) + 4) // 2
+            return BSpline(fit_params[:n_t], fit_params[n_t:], 3, extrapolate=True)(x)
+        else:  # fit_func == 'V'
             return Polynomials.victoreen(x, *fit_params)
-        else:
-            # Default to linear if function type is unknown
-            return Polynomials.linear(x, *fit_params[:2])
 
     def undo_normalization(self, x, normalized_spectrum, normalization_params):
         """

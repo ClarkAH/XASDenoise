@@ -2,9 +2,16 @@
 Prepare training data for the autoencoder model.
 """
 
+import inspect
+import warnings
 import numpy as np
 from xasdenoise.denoising_pipeline import PipelineConfig, DenoisingPipeline
-from xasdenoise.denoising_methods.denoisers import AutoencoderDenoiser, TemporalAutoencoderDenoiser
+from xasdenoise.denoising_methods.denoisers import AutoencoderDenoiser
+try:
+    # Optional module (not part of the public distribution)
+    from xasdenoise.denoising_methods.temporal_autoencoder_denoiser import TemporalAutoencoderDenoiser
+except ImportError:
+    TemporalAutoencoderDenoiser = None
 from sklearn.model_selection import train_test_split
 import tqdm
 
@@ -360,9 +367,17 @@ def prepare_training_data(spectrum_obj_list, config=None, denoiser=None,
 def _process_complex_arrays(processed_data):
     for key, value in processed_data.items():
         if np.iscomplexobj(value):
-            tmp_arr = np.zeros((value.shape[0], 2, value.shape[1]))
-            tmp_arr[:, 0, :] = np.real(value)
-            tmp_arr[:, 1, :] = np.imag(value)
+            if value.ndim == 2:
+                # (n, L) -> (n, 2, L)
+                tmp_arr = np.stack([np.real(value), np.imag(value)], axis=1)
+            elif value.ndim == 3:
+                # (n, C, L) -> (n, 2*C, L): real channels followed by imaginary channels
+                tmp_arr = np.concatenate([np.real(value), np.imag(value)], axis=1)
+            else:
+                raise ValueError(
+                    f"Unsupported complex array shape for '{key}': {value.shape}. "
+                    "Expected 2D (n, L) or 3D (n, C, L)."
+                )
             processed_data[key] = tmp_arr
 
     return processed_data
@@ -544,7 +559,11 @@ def train_autoencoder_model(spectrum_obj_list, config=None, denoiser_preproc=Non
         dont_shuffle = True
     else:
         dont_shuffle = False
-        
+
+    user_model_params = dict(model_params) if model_params is not None else {}
+    model_params = user_model_params
+    training_params = training_params if training_params is not None else {}
+
     # Model initialization parameters with defaults
     model_params = {
         'model_type': model_params.get('model_type', 'conv'),
@@ -554,7 +573,7 @@ def train_autoencoder_model(spectrum_obj_list, config=None, denoiser_preproc=Non
         'kernel_size': model_params.get('kernel_size', 11),
         'dilation': model_params.get('dilation', 1),
         'dropout_rate': model_params.get('dropout_rate', 0),
-        'layers': model_params.get('layers', model_params.get('channels', None)),
+        'channels': model_params.get('layers', model_params.get('channels', None)),
         'normalization_method': model_params.get('normalization_method', None),
         'bias': model_params.get('bias', False),
         'output_mode': model_params.get('output_mode', 'direct'),
@@ -562,7 +581,16 @@ def train_autoencoder_model(spectrum_obj_list, config=None, denoiser_preproc=Non
         'transpose_input': model_params.get('transpose_input', False),
         'input_channels': model_params.get('input_channels', 1)
     }
-    
+
+    # Keep only the parameters accepted by AutoencoderDenoiser.__init__
+    accepted = set(inspect.signature(AutoencoderDenoiser.__init__).parameters) - {'self'}
+    dropped = [k for k in model_params if k not in accepted]
+    user_dropped = [k for k in user_model_params
+                    if k not in accepted and not (k == 'layers' and 'channels' in accepted)]
+    if user_dropped:
+        warnings.warn(f"Ignoring model_params not accepted by AutoencoderDenoiser: {user_dropped}")
+    model_params = {k: v for k, v in model_params.items() if k not in dropped}
+
     # Training parameters with defaults
     training_params = {
         'batch_size': training_params.get('batch_size', 16),
@@ -610,12 +638,21 @@ def train_temporal_autoencoder_model(spectrum_time_series, config=None, denoiser
     Returns:
         EncoderModel: Trained autoencoder model.
     """
+    if TemporalAutoencoderDenoiser is None:
+        raise ImportError(
+            "TemporalAutoencoderDenoiser is not available: the module "
+            "'xasdenoise.denoising_methods.temporal_autoencoder_denoiser' is not installed."
+        )
+
+    model_params = model_params if model_params is not None else {}
+    training_params = training_params if training_params is not None else {}
+
     if config is None:
         # Create a default pipeline configuration
         config = PipelineConfig(
             verbose=0,
         )
-        
+
     processed_data = prepare_training_data(spectrum_time_series, config, denoiser_preproc, method=method,
                                            pairing_strategy=pairing_strategy, pair_window_size=pair_window_size)
 
@@ -673,7 +710,7 @@ def train_temporal_autoencoder_model(spectrum_time_series, config=None, denoiser
 
     return denoiser, training_metrics
 
-def split_by_compounds(compounds, compounds_for_test=[], compounds_to_exclude=[], train_frac=0.9, val_frac=0.05, test_frac=0.05, random_state=42):
+def split_by_compounds(compounds, compounds_for_test=None, compounds_to_exclude=None, train_frac=0.9, val_frac=0.05, test_frac=0.05, random_state=42):
     """
     Split data into train, validation, and test sets by compounds.
     
@@ -691,6 +728,11 @@ def split_by_compounds(compounds, compounds_for_test=[], compounds_to_exclude=[]
     Returns:
         tuple: (train_indices, val_indices, test_indices)
     """
+    if compounds_for_test is None:
+        compounds_for_test = []
+    if compounds_to_exclude is None:
+        compounds_to_exclude = []
+
     # Get unique compounds
     unique_compounds = np.unique(compounds)
     
@@ -729,9 +771,13 @@ def split_by_compounds(compounds, compounds_for_test=[], compounds_to_exclude=[]
         train_compounds, temp_compounds = train_test_split(
             unique_compounds, train_size=train_frac, random_state=random_state
         )
-        val_compounds, test_compounds = train_test_split(
-            temp_compounds, test_size=(test_frac / (val_frac + test_frac)), random_state=random_state
-        )
+        if test_frac is None or test_frac == 0:
+            # No randomly drawn test compounds; the remainder goes to validation
+            val_compounds, test_compounds = temp_compounds, []
+        else:
+            val_compounds, test_compounds = train_test_split(
+                temp_compounds, test_size=(test_frac / (val_frac + test_frac)), random_state=random_state
+            )
     
     # if test compounds are provided, include them into the test set
     if compounds_for_test is not None and len(compounds_for_test) > 0:

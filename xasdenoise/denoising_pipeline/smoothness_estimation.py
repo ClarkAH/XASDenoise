@@ -4,6 +4,7 @@ Smoothness Estimation Module
 This module handles smoothness estimation of XAS signals.
 """
 
+import warnings
 import numpy as np
 import matplotlib.pyplot as plt
 from typing import Optional, Dict, Any, Union
@@ -66,14 +67,18 @@ class SmoothnessEstimator:
     
     def is_smoothness_needed(self) -> bool:
         """Check if smoothness estimation is required."""
-        smoothness_methods = ['smoothness', 'kspace_exafs_smoothness_xanes']
-        downsampling_method = self.config.get('smoothness_downsampling_method')
-        if downsampling_method is None:
-            downsampling_method = self.config.get('data_downsampling_method')
+        # Input warping methods that require smoothness (see InputWarper)
+        smoothness_warping_methods = ['smoothness', 'kspace_exafs_smoothness_xanes']
+        # Downsampling methods that require smoothness (see denoising_utils.downsample_data)
+        smoothness_downsampling_methods = ['smoothness', 'kspace']
+        downsampling_methods = [
+            self.config.get('data_downsampling_method'),
+            self.config.get('smoothness_downsampling_method'),
+        ]
         warping_method = self.config.get('input_warping_method')
-        
-        return (downsampling_method in smoothness_methods or 
-                warping_method in smoothness_methods)
+
+        return (any(m in smoothness_downsampling_methods for m in downsampling_methods) or
+                (isinstance(warping_method, str) and warping_method in smoothness_warping_methods))
     
     def estimate_kspace_smoothness(self, x: np.ndarray, edge_energy: float) -> np.ndarray:
         """Estimate smoothness using k-space factors."""
@@ -174,31 +179,45 @@ class SmoothnessEstimator:
     
     def setup_denoiser_for_iteration(self, denoiser):
         """Setup denoiser for smoothness iteration."""
+        forced_settings = {
+            'refine_noise_estimate': False,
+            'refine_downsampled_estimate': False,
+            'optimize_params_find_tv_lambda': False,
+            'verbose': 0,
+        }
         try:
-            state = denoiser.save_state() if hasattr(denoiser, 'save_state') else None
-            
+            saved = denoiser.save_state() if hasattr(denoiser, 'save_state') else None
+            # Always remember the attributes modified here so they can be restored
+            # even if the denoiser does not implement save_state/restore_state
+            saved_attrs = {name: getattr(denoiser, name)
+                           for name in forced_settings if hasattr(denoiser, name)}
+
             # Configure denoiser for iteration
-            if hasattr(denoiser, 'refine_noise_estimate'):
-                denoiser.refine_noise_estimate = False
-            if hasattr(denoiser, 'refine_downsampled_estimate'):
-                denoiser.refine_downsampled_estimate = False
-            if hasattr(denoiser, 'optimize_params_find_tv_lambda'):
-                denoiser.optimize_params_find_tv_lambda = False
-            if hasattr(denoiser, 'verbose'):
-                denoiser.verbose = 0
-                
-            return state
-        except:
-            print(self.config.get('smoothness_use_simple_denoiser'))
+            for name in saved_attrs:
+                setattr(denoiser, name, forced_settings[name])
+
+            return {'state': saved, 'attrs': saved_attrs}
+        except Exception as e:
+            warnings.warn(f"Failed to set up denoiser for smoothness iteration: {e}")
             return None
-    
+
     def restore_denoiser_state(self, denoiser, state):
         """Restore denoiser state after iteration."""
-        if state is not None and hasattr(denoiser, 'restore_state'):
+        if state is None:
+            return
+        if not (isinstance(state, dict) and set(state.keys()) == {'state', 'attrs'}):
+            # Backward compatibility: a raw save_state() result
+            state = {'state': state, 'attrs': {}}
+        if state['state'] is not None and hasattr(denoiser, 'restore_state'):
             try:
-                denoiser.restore_state(state)
-            except:
-                pass
+                denoiser.restore_state(state['state'])
+            except Exception as e:
+                warnings.warn(f"Failed to restore denoiser state: {e}")
+        for name, value in state['attrs'].items():
+            try:
+                setattr(denoiser, name, value)
+            except Exception as e:
+                warnings.warn(f"Failed to restore denoiser attribute '{name}': {e}")
     
     def _process_temp_pipeline(self, x: np.ndarray, y_avg: np.ndarray,
                                noise: np.ndarray, smoothness: np.ndarray, 

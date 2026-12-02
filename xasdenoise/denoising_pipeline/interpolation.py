@@ -112,28 +112,36 @@ class DataInterpolator:
             
         return self
     
-    def interpolate(self, y: np.ndarray) -> np.ndarray:
+    def interpolate(self, y: np.ndarray, is_noise: bool = False) -> np.ndarray:
         """
         Interpolate data onto the uniform grid.
-        
+
         Args:
             y: Data to interpolate (1D or 2D)
-            
+            is_noise: If True, y is a noise standard deviation. Bin-averaging n points
+                reduces the noise std, so variances are averaged per bin and divided by n.
+
         Returns:
             Interpolated data on uniform grid
         """
         if not self.initialized:
             raise ValueError("Must call initialize() before interpolating")
-            
+
         if y is None:
             return None
-            
+
         if self.method is None:
             # No interpolation needed
             return y.copy()
-        
-        # Use binned interpolation for better performance and accuracy
-        y_interpolated = self._interpolate_with_bins(self.x_input, y, self.x_uniform)
+
+        if is_noise:
+            # std of a bin mean = sqrt(mean(sigma_i^2) / n)
+            counts = self._get_grid_bin_counts().reshape((-1,) + (1,) * (np.ndim(y) - 1))
+            variance = self._interpolate_with_bins(self.x_input, np.abs(y) ** 2, self.x_uniform)
+            y_interpolated = np.sqrt(np.maximum(variance, 0) / counts).astype(np.abs(y).dtype)
+        else:
+            # Use binned interpolation for better performance and accuracy
+            y_interpolated = self._interpolate_with_bins(self.x_input, y, self.x_uniform)
         # y_interpolated = self._interpolate_standard(self.x_input, y, self.x_uniform)
         
         if self.verbose >= 2:
@@ -141,26 +149,32 @@ class DataInterpolator:
             
         return y_interpolated
     
-    def uninterpolate(self, y_uniform: np.ndarray) -> np.ndarray:
+    def uninterpolate(self, y_uniform: np.ndarray, is_noise: bool = False) -> np.ndarray:
         """
         Uninterpolate data from uniform grid back to original grid.
-        
+
         Args:
             y_uniform: Data on uniform grid
-            
+            is_noise: If True, y_uniform is a noise std on the bin-averaged grid; it is
+                scaled back by sqrt(n) (inverse of interpolate(..., is_noise=True)).
+
         Returns:
             Data interpolated back to original grid
         """
         if not self.initialized:
             raise ValueError("Must call initialize() before uninterpolating")
-            
+
         if y_uniform is None:
             return None
-            
+
         if self.method is None:
             # No interpolation was applied
             return y_uniform.copy()
-        
+
+        if is_noise:
+            counts = self._get_grid_bin_counts().reshape((-1,) + (1,) * (np.ndim(y_uniform) - 1))
+            y_uniform = y_uniform * np.sqrt(counts)
+
         # Use standard interpolation for unwarping (simpler case)
         y_original = self._interpolate_standard(self.x_uniform, y_uniform, self.x_input)
         
@@ -269,25 +283,28 @@ class DataInterpolator:
         step_candidates = np.linspace(step_min, step_max, 20)
         
         best_grid = None
-        best_score = 0
+        best_score = np.inf
         x_min, x_max = x_warped.min(), x_warped.max()
-        
+
         # Build KD-Tree for efficiency
         tree = cKDTree(x_warped[:, None])
-        
+
         for step in step_candidates:
             shift_range = np.linspace(0, step, num_shifts)
-            N_pts = max(1, int((x_max - x_min) / step))
-            
+
             for shift in shift_range:
-                # Create grid with current step and shift
-                grid = np.linspace(x_min, x_max, N_pts) + shift
-                
-                # Calculate match score
+                # Create grid with current step and shift, kept within [x_min, x_max]
+                N_pts = max(1, int(np.floor((x_max - x_min - shift) / step + 1e-9)) + 1)
+                grid = x_min + shift + step * np.arange(N_pts)
+                grid = grid[grid <= x_max]
+                if len(grid) == 0:
+                    continue
+
+                # Calculate match score (mean distance to nearest data point; lower is better)
                 distances, _ = tree.query(grid[:, None])
                 match_score = np.sum(distances) / len(grid)
-                
-                if match_score > best_score:
+
+                if match_score < best_score:
                     best_score = match_score
                     best_grid = grid
         
@@ -309,20 +326,22 @@ class DataInterpolator:
         Returns:
             Interpolated data
         """
+        if np.iscomplexobj(y):
+            # Process real and imaginary parts separately to keep the imaginary part
+            y_real = self._interpolate_with_bins(x, np.real(y), x_uniform)
+            y_imag = self._interpolate_with_bins(x, np.imag(y), x_uniform)
+            return (y_real + 1j * y_imag).astype(y.dtype)
+
         dtype = y.dtype
         is_boolean = (dtype == np.bool_)
-        
+
         # Create bin edges
-        df = np.diff(x_uniform).max() if len(x_uniform) > 1 else 1.0
-        x_uniform_bins = np.concatenate([
-            [x_uniform[0] - df], 
-            (x_uniform[1:] + x_uniform[:-1]) / 2, 
-            [x_uniform[-1] + df]
-        ])
-        
+        x_uniform_bins = self._get_bin_edges(x_uniform)
+
         # Digitize the data
         digitized = np.digitize(x, x_uniform_bins)
-        num_bins = len(x_uniform) - 1
+        # len(x_uniform) + 1 edges -> len(x_uniform) bins (one per grid point)
+        num_bins = len(x_uniform)
         
         # Use specialized functions for different data types
         if is_boolean:
@@ -352,6 +371,32 @@ class DataInterpolator:
                 )
             return self._interpolate_numeric_data(x_avg, y_avg, x_uniform, dtype)
     
+    @staticmethod
+    def _get_bin_edges(x_uniform: np.ndarray) -> np.ndarray:
+        """Bin edges centred on the uniform grid points (len(x_uniform) + 1 edges)."""
+        df = np.diff(x_uniform).max() if len(x_uniform) > 1 else 1.0
+        return np.concatenate([
+            [x_uniform[0] - df],
+            (x_uniform[1:] + x_uniform[:-1]) / 2,
+            [x_uniform[-1] + df]
+        ])
+
+    def _get_grid_bin_counts(self) -> np.ndarray:
+        """
+        Number of input points averaged into each uniform grid point's bin.
+        Empty bins (filled by interpolation) get counts interpolated from neighbours,
+        and counts are clipped at 1.
+        """
+        n = len(self.x_uniform)
+        idx = np.digitize(self.x_input, self._get_bin_edges(self.x_uniform)) - 1
+        valid = (idx >= 0) & (idx < n)
+        counts = np.bincount(idx[valid], minlength=n).astype(float)
+        nonzero = counts > 0
+        if not np.any(nonzero):
+            return np.ones(n)
+        counts = np.interp(self.x_uniform, self.x_uniform[nonzero], counts[nonzero])
+        return np.maximum(counts, 1.0)
+
     def _interpolate_boolean_data(self, x_avg: np.ndarray, y_avg: np.ndarray,
                                  x_uniform: np.ndarray, dtype) -> np.ndarray:
         """Handle boolean data interpolation with thresholding."""
@@ -402,7 +447,8 @@ class DataInterpolator:
     def _compute_bounds(self, y: np.ndarray) -> Union[float, Tuple[float, float]]:
         """Compute boundary values for extrapolation."""
         if len(y.shape) > 1 and y.shape[1] > 1:
-            return (np.median(y[:5, :]), np.median(y[-5:, :]))
+            # Per-column edge values; interp1d broadcasts each array over y.shape[1:]
+            return (np.median(y[:5, :], axis=0), np.median(y[-5:, :], axis=0))
         else:
             return (np.median(y[:5]), np.median(y[-5:]))
     

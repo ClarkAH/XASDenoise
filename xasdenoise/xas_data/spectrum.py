@@ -240,6 +240,7 @@ class Spectrum:
         Args:
             indices (np.ndarray): Indices to delete along the energy axis.
         """             
+        n_energy = len(self.energy)
         self.energy = np.delete(self.energy, indices)
         for attr in self.y_arrays:
             array = getattr(self, attr)
@@ -249,16 +250,16 @@ class Spectrum:
         # also apply to "new_arrays" if they exist
         for attr in self.new_arrays:
             array = getattr(self, attr)
-            if array is not None and array.shape[0] > 1 and array.shape[0] == len(indices):
+            if isinstance(array, np.ndarray) and array.ndim > 0 and array.shape[0] > 1 and array.shape[0] == n_energy:
                 setattr(self, attr, np.delete(array, indices, axis=0))
-                
-        if hasattr(self.metadata, 'pre_edge_min_E') and (self.metadata["pre_edge_min_E"] < (self.energy[0]-self.edge)):
+
+        if 'pre_edge_min_E' in self.metadata and (self.metadata["pre_edge_min_E"] < (self.energy[0]-self.edge)):
             self.metadata["pre_edge_min_E"] = self.energy[0]-self.edge
-        if hasattr(self.metadata, 'pre_edge_max_E') and (self.metadata["pre_edge_max_E"] > (self.energy[-1]-self.edge)):
+        if 'pre_edge_max_E' in self.metadata and (self.metadata["pre_edge_max_E"] > (self.energy[-1]-self.edge)):
             self.metadata["pre_edge_max_E"] = -30 if -30 > (self.energy[0]-self.edge) else (self.energy[10]-self.edge)
-        if hasattr(self.metadata, 'post_edge_min_E') and (self.metadata["post_edge_min_E"] < (self.energy[0]-self.edge)):
+        if 'post_edge_min_E' in self.metadata and (self.metadata["post_edge_min_E"] < (self.energy[0]-self.edge)):
             self.metadata["post_edge_min_E"] = 30 if 30 < (self.energy[-1]-self.edge) else (self.energy[-10]-self.edge)
-        if hasattr(self.metadata, 'post_edge_max_E') and (self.metadata["post_edge_max_E"] > (self.energy[-1]-self.edge)):
+        if 'post_edge_max_E' in self.metadata and (self.metadata["post_edge_max_E"] > (self.energy[-1]-self.edge)):
             self.metadata["post_edge_max_E"] = (self.energy[-1]-self.edge)
 
     def delete_time_indices(self, indices: np.ndarray):
@@ -424,6 +425,11 @@ class Spectrum:
         """
         from scipy.interpolate import interp1d, PchipInterpolator, UnivariateSpline
 
+        # Complex data: interpolate real and imaginary parts separately (pchip/spline do not support complex)
+        if np.iscomplexobj(y):
+            return (self._interpolate(x, y.real, x_new, method)
+                    + 1j * self._interpolate(x, y.imag, x_new, method))
+
         # Handle boolean arrays (e.g., masks)
         if y.dtype == bool:
             method = 'nearest'
@@ -480,8 +486,16 @@ class Spectrum:
                 x_new = new_energy
                 
                 # Interpolate array and store it in "self"
-                y_new = self._interpolate(x, y, x_new, method)                            
+                y_new = self._interpolate(x, y, x_new, method)
                 setattr(self, attr, y_new)
+
+        # also interpolate "new_arrays" defined on the energy grid
+        for attr in list(self.new_arrays):
+            array = self.new_arrays[attr]
+            if isinstance(array, np.ndarray) and array.ndim > 0 and array.shape[0] == len(self.energy):
+                y = array if mask is None else array[mask]
+                x = self.energy if mask is None else self.energy[mask]
+                setattr(self, attr, self._interpolate(x, y, new_energy, method))
 
         # Update the energy grid
         self.energy = new_energy
@@ -519,15 +533,22 @@ class Spectrum:
         """        
         # Binning method which preserves correlations between neighboring points
         # by applying a moving average filter and then binning the result
-        def _bin_spectrum(data, w):
+        def _bin_spectrum(data, w, attr=None):
             win = np.ones(w) / w
+            if data.dtype == bool:
+                # bin masks as float then threshold: a binned point is a glitch if any point in the bin is a glitch,
+                # and valid (data_mask) only if all points in the bin are valid
+                binned = convolve1d(data.astype(float), win, mode='reflect', axis=0)
+                if attr == 'glitch_mask':
+                    return binned > 1e-8
+                return binned >= 1 - 1e-8
             return convolve1d(data, win, mode='reflect', axis=0)
         # Binning method which averages neighboring points without overlap
         # def _bin_spectrum(data, w):
         #     return np.mean(array.reshape(new_size, factor), axis=1)
-        
-        if factor is None and size is None:
-            raise ValueError("Either factor or size must be specified.")
+
+        if factor is None and size is None and resolution is None:
+            raise ValueError("Either factor or size or resolution must be specified.")
                 
         if size is None and factor is not None:
             size = len(self.energy) // factor
@@ -556,6 +577,7 @@ class Spectrum:
             indices = self.find_matching_indices_between_two_energy_grids(self.energy, new_energy_grid)
             
         # Bin energy
+        n_energy = len(self.energy)
         self.energy = _bin_spectrum(self.energy, factor)[indices]
 
         # Bin all y-grid arrays
@@ -563,9 +585,15 @@ class Spectrum:
             array = getattr(self, attr)
             if array is not None:
                 if array.ndim == 1:
-                    setattr(self, attr, _bin_spectrum(array, factor)[indices])
+                    setattr(self, attr, _bin_spectrum(array, factor, attr)[indices])
                 elif array.ndim == 2:
-                    setattr(self, attr, _bin_spectrum(array, factor)[indices, :])
+                    setattr(self, attr, _bin_spectrum(array, factor, attr)[indices, :])
+
+        # also bin "new_arrays" defined on the energy grid
+        for attr in list(self.new_arrays):
+            array = self.new_arrays[attr]
+            if isinstance(array, np.ndarray) and array.ndim > 0 and array.shape[0] == n_energy:
+                setattr(self, attr, _bin_spectrum(array, factor, attr)[indices])
     
     
     def downsample_spectrum(self, 
@@ -620,8 +648,15 @@ class Spectrum:
             raise ValueError("Either new_energy_grid or energy_grid_type must be specified.")
 
         # Downsample the energy grid
+        n_energy = len(self.energy)
         self.energy = self.energy[indices]
-        
+
+        # also downsample "new_arrays" defined on the energy grid
+        for attr in list(self.new_arrays):
+            array = self.new_arrays[attr]
+            if isinstance(array, np.ndarray) and array.ndim > 0 and array.shape[0] == n_energy:
+                setattr(self, attr, array[indices])
+
         # Downsample all y-grid arrays
         for attr in self.y_arrays:
             array = getattr(self, attr)
@@ -632,7 +667,7 @@ class Spectrum:
                     setattr(self, attr, array[indices, :])
     
     def bin_spectrum_onto_grid(self, new_energy_grid: np.ndarray):
-        def _bin_func(x, y, x_new):
+        def _bin_func(x, y, x_new, bool_all=False):
             """
             Interpolate data onto a new grid using binning.
             
@@ -652,19 +687,24 @@ class Spectrum:
             digitized = np.digitize(x, x_new_bins)
             
             # Preallocate arrays
-            x_avg = np.zeros(len(x_new)-1)
+            # digitize returns 1..len(x_new) for points inside the bin edges
+            x_avg = np.zeros(len(x_new))
             if y.ndim > 1:
-                y_avg = np.zeros((len(x_new)-1, y.shape[1]), dtype=dtype)
+                y_avg = np.zeros((len(x_new), y.shape[1]), dtype=dtype)
             else:
-                y_avg = np.zeros(len(x_new)-1, dtype=dtype)
-            
+                y_avg = np.zeros(len(x_new), dtype=dtype)
+
             # Average data within downsampling bins
             valid_bins = 0
-            for i in range(1, len(x_new)):
+            for i in range(1, len(x_new) + 1):
                 indices = np.where(digitized == i)[0]
                 if len(indices) > 0:
                     x_avg[valid_bins] = np.mean(x[indices])
-                    if y.ndim > 1:
+                    if dtype == bool:
+                        # masks: data_mask is valid only if all points are valid, glitch_mask if any point is a glitch
+                        reduce = np.all if bool_all else np.any
+                        y_avg[valid_bins] = reduce(y[indices], axis=0)
+                    elif y.ndim > 1:
                         y_avg[valid_bins, :] = np.mean(y[indices, :], axis=0)
                     else:
                         y_avg[valid_bins] = np.mean(y[indices])
@@ -682,7 +722,7 @@ class Spectrum:
         for attr in self.y_arrays:
             array = getattr(self, attr)
             if array is not None:
-                new_energy, y = _bin_func(self.energy, array, new_energy_grid)
+                new_energy, y = _bin_func(self.energy, array, new_energy_grid, bool_all=(attr == 'data_mask'))
                 setattr(self, attr, y)
         self.energy = new_energy
         
@@ -696,8 +736,6 @@ class Spectrum:
         Returns:
             np.ndarray: Indices for the energy grid linear in k-space.
         """
-        num_pts = len(new_energy)
-        
         # find the most closely matching energy values of "new_energy" with respect to initial "energy" grid
         tree = KDTree(energy.reshape(-1, 1))
         _, indices = tree.query(new_energy.reshape(-1, 1))  # Find closest original indices
@@ -972,7 +1010,7 @@ class Spectrum:
         spectrum = uniform_filter1d(spectrum, win, axis=0)
         
         derivative = np.gradient(spectrum, energy)
-        max_deriv_pos = np.argmax(derivative) - 1
+        max_deriv_pos = np.argmax(derivative)
         return round(energy[max_deriv_pos], 1)
     
     def _get_region_indices(

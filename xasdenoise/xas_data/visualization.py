@@ -135,8 +135,9 @@ def spectrum_plot(
         
         # Get labels for the time instances
         if time_index is not None:
-            spectrum = spectrum[:, time_index]
-            time_labels = time_index
+            # keep the spectrum 2D also for a single integer time index
+            time_labels = np.atleast_1d(time_index)
+            spectrum = spectrum[:, time_labels]
         else:
             time_labels = np.arange(spectrum.shape[1])
             
@@ -266,7 +267,7 @@ def plot_spectrum_edge(
     title: str = 'Zoom to spectrum edge',
     time_averaged: bool = True,
     time_index: Optional[int] = None,
-    crop_min: int = 50,
+    crop_min: int = -50,
     crop_max: int = 50,
     figsize: tuple = (8, 6)
 ) -> None:
@@ -278,7 +279,7 @@ def plot_spectrum_edge(
         title (str): Title of the plot. Defaults to 'Zoom to spectrum edge'.
         time_averaged (bool): Whether to plot the time-averaged spectrum. Defaults to True.
         time_index (Optional[int]): Which time index to plot. Defaults to None.
-        crop_min (int): Minimum crop around the edge. Defaults to 50.
+        crop_min (int): Minimum crop around the edge (relative to the edge, in eV). Defaults to -50.
         crop_max (int): Maximum crop around the edge. Defaults to 50.
     """
     setup_plot(title, figsize)
@@ -451,6 +452,11 @@ def plot_spectrum_time_instances(
     label = getattr(data, 'compound', '__nolegend__')
     crop = get_crop(data.energy, data.edge, crop_min or 0, crop_max or 0) if crop_min or crop_max else None
 
+    # bin the time instances first so that the selected time indices refer to the binned data
+    if time_binning_size is not None:
+        data = data.copy()
+        data.bin_time_instances(time_binning_size)
+
     if time_instance_number is not None:
         if time_instance_number > data.spectrum.shape[1]:
             time_instance_number = data.spectrum.shape[1]
@@ -462,10 +468,6 @@ def plot_spectrum_time_instances(
 
     if vertical_displacement_offset is None:
         vertical_displacement_offset = data.spectrum[:, 0].mean()
-
-    if time_binning_size is not None:
-        data = data.copy()
-        data.bin_time_instances(time_binning_size)
                 
     spectrum_plot(data.energy, data.spectrum, label, crop, time_indices, cmap)
         

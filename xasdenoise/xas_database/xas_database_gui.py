@@ -12,16 +12,19 @@ from scipy.ndimage import label
 # TODO: upon changing the element, all compounds are still shown, which blocks the plot
 # TODO: pre-load only the time-averaged data to avoid having to recompute the time averages every single time
 class InteractiveDataProcessing:
-    def __init__(self, spectrum_list):
+    def __init__(self, spectrum_list, on_metadata_change=None):
         """
         Initialize the interactive data processing interface with the given spectrum list.
 
         Args:
             spectrum_list (list): List of spectrum objects to process.
+            on_metadata_change (callable, optional): Called with the list of spectra whose
+                metadata was edited by the GUI (glitches, normalization parameters).
         """
         
         # Initialize data and control variables
         self.input_spectrum_list = spectrum_list
+        self.on_metadata_change = on_metadata_change
         
         self.selected_elements = np.unique([s.metadata['element'] for s in self.input_spectrum_list])
         self.selected_element = self.selected_elements[0]
@@ -214,17 +217,20 @@ class InteractiveDataProcessing:
         
 
         if has_stored_params:
-            if abs(ref_metadata['pre_edge_min_E']) == np.inf:
-                ref_metadata['pre_edge_min_E'] = np.min(ref_energy)
-            if abs(ref_metadata['post_edge_max_E']) == np.inf:
-                ref_metadata['post_edge_max_E'] = np.max(ref_energy)
-                
-                
+            # Edge-relative values; replace infinite bounds locally (do not mutate stored metadata)
+            pre_edge_min_E = ref_metadata['pre_edge_min_E']
+            post_edge_max_E = ref_metadata['post_edge_max_E']
+            if abs(pre_edge_min_E) == np.inf:
+                pre_edge_min_E = np.min(ref_energy) - ref_edge
+            if abs(post_edge_max_E) == np.inf:
+                post_edge_max_E = np.max(ref_energy) - ref_edge
+
+
             # Use stored parameters (convert from edge-relative to absolute)
-            pre_edge_min_init = int(ref_edge + ref_metadata['pre_edge_min_E'])
+            pre_edge_min_init = int(ref_edge + pre_edge_min_E)
             pre_edge_max_init = int(ref_edge + ref_metadata['pre_edge_max_E'])
             post_edge_min_init = int(ref_edge + ref_metadata['post_edge_min_E'])
-            post_edge_max_init = int(ref_edge + ref_metadata['post_edge_max_E'])
+            post_edge_max_init = int(ref_edge + post_edge_max_E)
             pre_edge_fit_func_init = ref_metadata.get('pre_edge_fit_func', 'V')
             post_edge_fit_func_init = ref_metadata.get('post_edge_fit_func', 'V')
             print(f"Loading stored normalization parameters for {self.spectrum_names[idx]}")
@@ -480,7 +486,7 @@ class InteractiveDataProcessing:
         
         # also load the data based on the selected monochromator   
         if self.selected_monochromator != 'All':
-            self.spectrum_list = preprocess_spectrum_list.get_spectra(self.spectrum_list, key='monochromator', value=self.selected_monochromator, copy=False)
+            self.spectrum_list = preprocess_spectrum_list.get_spectra(self.spectrum_list, key='monochromator', value=self.selected_monochromator, copy=False, default='Unknown')
         
         # energy arrays for normalization
         self.energy = [spectrum.energy for spectrum in self.spectrum_list]
@@ -600,7 +606,17 @@ class InteractiveDataProcessing:
         Args:
             b: Button triggering the function (optional).
         """
-        
+
+        # Read the currently displayed widget values (edge-relative), so the fit params are
+        # defined even if no control was changed and are not stale after a compound switch
+        ref_edge = self.edges[self.compound_idx] if self.compound_idx is not None else self.edges[0]
+        self.pre_edge_fit_params = [self.normalize_preedge_min_slider.value - ref_edge,
+                                    self.normalize_preedge_max_slider.value - ref_edge,
+                                    self.pre_edge_fit_func_selector.value]
+        self.post_edge_fit_params = [self.normalize_postedge_min_slider.value - ref_edge,
+                                     self.normalize_postedge_max_slider.value - ref_edge,
+                                     self.post_edge_fit_func_selector.value]
+
         if self.compound_idx is not None:
             # Single compound selected
             x_fit = self.energy[self.compound_idx]
@@ -627,6 +643,7 @@ class InteractiveDataProcessing:
             self.spectrum_list[self.compound_idx].metadata['pre_edge_fit_func'] = self.pre_edge_fit_params[2]
             self.spectrum_list[self.compound_idx].metadata['post_edge_fit_func'] = self.post_edge_fit_params[2]
             
+            self._notify_metadata_change([self.spectrum_list[self.compound_idx]])
             print("Spectrum normalized successfully.")
             self.add_normalization_lines()
         else:
@@ -660,6 +677,7 @@ class InteractiveDataProcessing:
                 self.spectrum_list[idx].metadata['pre_edge_fit_func'] = self.pre_edge_fit_params[2]
                 self.spectrum_list[idx].metadata['post_edge_fit_func'] = self.post_edge_fit_params[2]
             
+            self._notify_metadata_change(self.spectrum_list)
             print(f"Successfully normalized all {num_compounds} compounds.")
             self.initialize_plot()  # Refresh plot to show all normalized spectra
 
@@ -680,6 +698,7 @@ class InteractiveDataProcessing:
             # Keep the fields but reset to default values (they're still useful for next normalization)
             # No need to delete them as they're part of the standard metadata structure
             
+            self._notify_metadata_change([self.spectrum_list[self.compound_idx]])
             print(f"Restored original spectrum for {self.spectrum_names[self.compound_idx]}")
             self.initialize_plot()
         else:
@@ -692,6 +711,7 @@ class InteractiveDataProcessing:
                 self.spectrum_list[idx].metadata['normalized'] = False
                 # Keep the fields but reset to default values
             
+            self._notify_metadata_change(self.spectrum_list)
             print(f"Restored original spectra for all {len(self.spectrum_list)} {self.selected_element} compounds")
             self.initialize_plot()
 
@@ -851,7 +871,7 @@ class InteractiveDataProcessing:
             b: Button triggering the function (optional).
         """
         
-        self.glitch_masks = self.current_glitch_masks.copy()
+        self.glitch_masks = copy.deepcopy(self.current_glitch_masks)
         print("Glitch mask updated successfully.")
 
     def delete_glitch_mask(self, b):
@@ -1293,7 +1313,7 @@ class InteractiveDataProcessing:
         elif self.structuring_element_size < 0:
             struct_elem = np.ones(abs(self.structuring_element_size), dtype=bool)
             return binary_erosion(mask, structure=struct_elem)
-        return mask
+        return mask.copy()
 
     def automatic_glitch_detection(self, change):
         """
@@ -1380,4 +1400,10 @@ class InteractiveDataProcessing:
                 for i, (start, end) in enumerate(regions):
                     spectrum.metadata['glitches'].append((spectrum.energy[start], spectrum.energy[end]))
                 
+        self._notify_metadata_change(self.spectrum_list)
         print("Spectrum glitch masks have been successfully updated.")
+
+    def _notify_metadata_change(self, spectra):
+        """Inform the owner (e.g. XASDatabase) that the metadata of these spectra was edited."""
+        if self.on_metadata_change is not None:
+            self.on_metadata_change(list(spectra))

@@ -85,7 +85,7 @@ def resample_spectra_onto_a_new_energy_grid(spectrum_list, energy_grid=None,
         E_pre_edge = kwargs['E_pre_edge']
         E_post_edge = kwargs['E_post_edge'] 
         N_pts = kwargs['N_pts']
-        energy_grid = create_energy_grid(grid_type, E_pre_edge, E_post_edge, N_pts, **kwargs)
+        energy_grid = create_energy_grid(grid_type, E_pre_edge, E_post_edge, N_pts)
     
     # Process each spectrum
     for spectrum in spectrum_list:

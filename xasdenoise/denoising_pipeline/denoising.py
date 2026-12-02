@@ -10,6 +10,7 @@ This module perfoms signal denoising including:
 
 import numpy as np
 import copy
+import warnings
 from typing import Optional, Dict, Any, Tuple, Union
 
 from xasdenoise.denoising_methods import denoising_utils
@@ -39,7 +40,8 @@ class DenoisingProcessor:
                 data_mask: Optional[np.ndarray] = None,
                 y_reference: Optional[np.ndarray] = None,
                 edge_energy: Optional[float] = None,
-                x_original: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                x_original: Optional[np.ndarray] = None,
+                x_warped: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Apply denoising to the input data.
         
@@ -53,7 +55,10 @@ class DenoisingProcessor:
             y_reference: Optional reference data
             edge_energy: Edge energy for region splitting
             x_original: Original energy array (for region splitting)
-            
+            x_warped: Warped coordinates of the x_original points (non-uniform, before
+                interpolation onto the denoising grid). Used to map grid points back
+                to energies for region splitting when input warping is applied.
+
         Returns:
             Tuple of (denoised_data, error_estimates, noise_estimates)
         """
@@ -76,23 +81,29 @@ class DenoisingProcessor:
             
             # Tranpose data
             if axis != 0:
-                x = x.T
+                # Time axis: y is (n_energy, n_time) -> (n_time, n_energy).
+                # Energy-specific arrays (x, smoothness, data_mask) do not apply along
+                # time, so use a time coordinate, uniform smoothness and an all-True mask.
+                n_time = y.shape[1]
+                x = np.arange(n_time, dtype=float)
                 y = y.T
                 noise = noise.T if noise is not None else None
-                smoothness = smoothness.T if smoothness is not None else None
+                smoothness = np.ones((n_time, 1)) if smoothness is not None else None
                 y_reference = y_reference.T if y_reference is not None else None
-                data_mask = data_mask.T if data_mask is not None else None
-                
+                data_mask = np.ones(n_time, dtype=bool) if data_mask is not None else None
+
             # Prepare prediction arrays (full resolution)
             x_predict = x.copy()
             noise_predict = noise.copy()
-            
+
             # Prepare masked data for denoising
             masked_data = self._prepare_masked_data(x, y, noise, smoothness, y_reference, data_mask)
-                
+
             # Apply the appropriate denoising strategy
+            # (XANES/EXAFS splitting only makes sense along the energy axis)
             y_denoised, y_error, y_noise = self._apply_denoising_strategy(
-                masked_data, x_predict, noise_predict, denoiser, edge_energy, x_original
+                masked_data, x_predict, noise_predict, denoiser, edge_energy, x_original,
+                allow_split=(axis == 0), x_warped=x_warped, y_input=y
             )
             
             # Override inputs for next axis if needed
@@ -137,18 +148,22 @@ class DenoisingProcessor:
     def _apply_denoising_strategy(self, masked_data: Dict, x_predict: np.ndarray, 
                                  noise_predict: np.ndarray, denoiser,
                                  edge_energy: Optional[float] = None,
-                                 x_original: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                                 x_original: Optional[np.ndarray] = None,
+                                 allow_split: bool = True,
+                                 x_warped: Optional[np.ndarray] = None,
+                                 y_input: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Apply the appropriate denoising strategy based on configuration."""
-        
+
         # Determine strategy based on configuration
         downsampling_method = self.config.get('data_downsampling_method', None)
-        split_regions = self.config.get('split_xanes_exafs', False)
-        
+        split_regions = self.config.get('split_xanes_exafs', False) and allow_split
+
         if downsampling_method is not None:
             return self._denoise_with_downsampling(masked_data, x_predict, noise_predict, denoiser)
         elif split_regions:
             return self._denoise_split_regions(
-                masked_data, x_predict, noise_predict, denoiser, edge_energy, x_original
+                masked_data, x_predict, noise_predict, denoiser, edge_energy, x_original,
+                x_warped=x_warped, y_input=y_input
             )
         else:
             return self._denoise_standard(masked_data, x_predict, noise_predict, denoiser)
@@ -182,40 +197,63 @@ class DenoisingProcessor:
     def _denoise_split_regions(self, masked_data: Dict, x_predict: np.ndarray,
                               noise_predict: np.ndarray, denoiser,
                               edge_energy: Optional[float], 
-                              x_original: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                              x_original: Optional[np.ndarray],
+                              x_warped: Optional[np.ndarray] = None,
+                              y_input: Optional[np.ndarray] = None) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Apply denoising by splitting XANES and EXAFS regions."""
-        
+
         if self.verbose > 0:
             print('Denoising with XANES/EXAFS region splitting')
-        
+
         # Determine threshold energy
         if edge_energy is None:
             raise ValueError("Edge energy is required for region splitting")
-        
+
         split_energy = self.config.get('split_xanes_exafs_energy')
         if split_energy is None:
             split_energy = edge_energy
-        
-        # Use original energy array for splitting if available
-        x_for_splitting = x_original if x_original is not None else x_predict
-        
+
+        # Map the coordinates actually used for denoising back to energies (eV)
+        if (x_warped is not None and x_original is not None
+                and len(x_warped) == len(x_original)):
+            # Input warping applied: grid coordinates are in the warped domain
+            order = np.argsort(x_warped)
+            xw_sorted, xo_sorted = np.asarray(x_warped)[order], np.asarray(x_original)[order]
+            to_energy = lambda c: np.interp(c, xw_sorted, xo_sorted)
+            x_for_splitting = to_energy(x_predict)
+        else:
+            # No warping: grid coordinates are already energies
+            to_energy = lambda c: c
+            if x_original is not None and len(x_original) == len(x_predict):
+                x_for_splitting = x_original
+            else:
+                x_for_splitting = x_predict
+
         # Define energy regions
         xanes_region = np.where(x_for_splitting < split_energy)[0]
         exafs_region = np.where(x_for_splitting >= split_energy)[0]
         regions = [xanes_region, exafs_region]
-        
+
         # Define masked regions if data mask is applied
         if self.config.get('apply_data_mask', False):
-            regions_masked = self._get_masked_regions(split_energy, masked_data['x'])
+            regions_masked = self._get_masked_regions(split_energy, to_energy(masked_data['x']))
         else:
             regions_masked = regions
-        
-        # Initialize output arrays
+
+        # Initialize output arrays (complex-safe). Regions that cannot be denoised
+        # (e.g. fully masked) fall back to the input values.
         y_shape = (len(x_predict), masked_data['y'].shape[1])
-        y_denoised = np.zeros(y_shape)
+        out_dtype = np.result_type(masked_data['y'].dtype, np.float64)
+        if y_input is not None and y_input.shape == y_shape:
+            y_denoised = np.array(y_input, dtype=out_dtype)
+        else:
+            y_denoised = np.zeros(y_shape, dtype=out_dtype)
         y_error = np.zeros(y_shape)
-        y_noise = np.zeros(y_shape)
-        
+        if noise_predict is not None and noise_predict.shape == y_shape:
+            y_noise = np.array(noise_predict, dtype=np.result_type(noise_predict.dtype, np.float64))
+        else:
+            y_noise = np.zeros(y_shape)
+
         # Process each region
         region_names = ['XANES', 'EXAFS']
         for i, (region, region_masked, name) in enumerate(zip(regions, regions_masked, region_names)):
@@ -242,9 +280,8 @@ class DenoisingProcessor:
                 y_denoised[region, :], y_error[region, :], y_noise[region, :] = denoiser.denoise()
                 
             except Exception as e:
-                if self.verbose > 0:
-                    print(f'Error in {name} region denoising: {e}')
-                    print('Falling back to standard denoising')
+                warnings.warn(f'Error in {name} region denoising: {e}. '
+                              'Falling back to standard denoising.')
                 return self._denoise_standard(masked_data, x_predict, noise_predict, denoiser)
         
         return y_denoised, y_error, y_noise

@@ -82,8 +82,9 @@ class XASDatabase:
 
     def delete_spectrum(self, key: str, value: str) -> None:
         """Delete spectra by metadata key-value pair."""
-        self.database_metadata = [m for m in self.database_metadata if not m.get(key) == value]
-        self.spectra = [s for i, s in enumerate(self.spectra) if not self.database_metadata[i].get(key) == value]
+        keep = [not m.get(key) == value for m in self.database_metadata]
+        self.spectra = [s for s, k in zip(self.spectra, keep) if k]
+        self.database_metadata = [m for m, k in zip(self.database_metadata, keep) if k]
 
     def delete_spectrum_attributes(self, attribute: str) -> None:
         for s in self.spectra:
@@ -200,7 +201,11 @@ class XASDatabase:
     def get_metadata_as_dataframe(self, metadata_field_name: list = None) -> pd.DataFrame:
         if metadata_field_name is None:
             metadata_field_names = self.get_metadata_field_names(include_dynamic_fields=True)
-        
+        elif isinstance(metadata_field_name, str):
+            metadata_field_names = [metadata_field_name]
+        else:
+            metadata_field_names = list(metadata_field_name)
+
         if self.database_metadata == []:
             raise ValueError("No metadata available to create DataFrame.")
 
@@ -245,11 +250,14 @@ class XASDatabase:
     # ========================================================================
     
     def resample_xas_spectra(self, energy_grid: Optional[np.ndarray] = None,
-                                    resampling_method: Optional[str] = 'linear_in_energy',
+                                    resampling_method: Optional[str] = 'interpolate',
                                     **kwargs) -> None:
 
         """Wrapper function for spectrum resampling"""
-        
+        if resampling_method not in ('interpolate', 'bin', 'downsample'):
+            raise ValueError(f"Unknown resampling_method: {resampling_method}. "
+                             f"Use 'interpolate', 'bin' or 'downsample'")
+
         # Log the resampling operation
         parameters = {
             'energy_grid': energy_grid,
@@ -263,7 +271,7 @@ class XASDatabase:
         
     def _resample_xas_spectra(self, spectra, 
                               energy_grid: Optional[np.ndarray] = None,
-                              resampling_method: Optional[str] = 'linear_in_energy',
+                              resampling_method: Optional[str] = 'interpolate',
                               **kwargs) -> None:
         """
         Resample all spectra onto a new energy grid.
@@ -315,7 +323,8 @@ class XASDatabase:
                             remove_bad_time_instances=False, remove_duplicate_compounds=False,
                             time_pts_keep=None, time_bin_size=None, time_average=False,
                             crop_energy=None, normalize_spectrum=False, center_edges=False,
-                            estimate_background=False, remove_glitches=False, crop_glitch_edges=True) -> None:
+                            estimate_background=False, remove_glitches=False, crop_glitch_edges=True,
+                            data_normalized=None) -> None:
         """Wrapper function around process_xas_spectra"""
         
         # Log the processing operation
@@ -332,7 +341,8 @@ class XASDatabase:
             'center_edges': center_edges,
             'estimate_background': estimate_background,
             'remove_glitches': remove_glitches,
-            'crop_glitch_edges': crop_glitch_edges
+            'crop_glitch_edges': crop_glitch_edges,
+            'data_normalized': data_normalized
         }
 
         self._process_xas_spectra(self.spectra, **parameters)
@@ -346,7 +356,8 @@ class XASDatabase:
                             remove_bad_time_instances=False, remove_duplicate_compounds=False,
                             time_pts_keep=None, time_bin_size=None, time_average=False,
                             crop_energy=None, normalize_spectrum=False, center_edges=False,
-                            estimate_background=False, remove_glitches=False, crop_glitch_edges=True) -> None:
+                            estimate_background=False, remove_glitches=False, crop_glitch_edges=True,
+                            data_normalized=None) -> None:
         """
         Preprocess a list of XAS spectra with cropping, normalization, and edge centering.
         
@@ -372,6 +383,9 @@ class XASDatabase:
             estimate_background (bool): Whether to estimate background functions
             remove_glitches (bool): Whether to remove glitches based on glitch masks
             crop_glitch_edges (bool): Whether to crop edges around glitches
+            data_normalized (bool, optional): Whether the spectra are normalized when edges are centered /
+                background is estimated (fixes the edge step to 0->1). None: use each spectrum's
+                metadata['normalized'] flag (set by normalization), defaulting to True.
 
         Returns:
             list: List of processed Spectrum objects
@@ -403,9 +417,13 @@ class XASDatabase:
         if time_pts_keep is not None:
             for spectrum in spectra:
                 n_times = spectrum.spectrum.shape[1]
-                start_idx = n_times // 2 - time_pts_keep // 2
-                end_idx = start_idx + time_pts_keep
-                spectrum.spectrum = spectrum.spectrum[:, start_idx:end_idx]
+                if time_pts_keep >= n_times:
+                    continue
+                start_idx = max(0, n_times // 2 - time_pts_keep // 2)
+                end_idx = min(n_times, start_idx + time_pts_keep)
+                # Delete outside [start_idx, end_idx) from all time-dimension arrays (spectrum, I0, I1, ...)
+                drop = np.r_[0:start_idx, end_idx:n_times]
+                spectrum.delete_time_indices(drop)
 
         # Bin time instances
         if time_bin_size is not None:
@@ -417,7 +435,7 @@ class XASDatabase:
 
         # Center edges if requested
         if center_edges:
-            processing_utils.center_edges(spectra)
+            processing_utils.center_edges(spectra, normalized=data_normalized)
 
         # Crop energy range
         if crop_energy is not None:
@@ -430,7 +448,7 @@ class XASDatabase:
         # Estimate background
         if estimate_background:
             for spectrum in spectra:
-                preprocess_spectrum.estimate_background(spectrum)
+                preprocess_spectrum.estimate_background(spectrum, normalized=data_normalized)
         
         # Remove glitches
         if remove_glitches:
@@ -540,18 +558,50 @@ class XASDatabase:
         
         # Loading is asynchronous so the order between database and loaded spectra is not the same
         # Sort accordingly if metadata was loaded
-        if self.database_metadata and len(self.database_metadata) == len(loaded_spectra):
+        # Note: self.spectra is empty here, so match each loaded spectrum to a stored metadata
+        # entry (by compound and name) and keep the stored metadata (incl. processed/resampled flags).
+        loaded_metadata = self.database_metadata
+        self.database_metadata = []
+        sorted_metadata = None
+        if loaded_metadata and len(loaded_metadata) == len(loaded_spectra):
             print("Sorting loaded spectra to match database metadata...")
+            pool = list(loaded_metadata)
             sorted_metadata = []
-            for spectrum, metadata in zip(self.spectra, self.database_metadata):
-                if spectrum.compound == metadata.compound:
-                    sorted_metadata.append(metadata)
-                else:
-                    print(f"Warning: No matching spectrum found for metadata {metadata.compound}, {metadata.edge}")
+            for spectrum in loaded_spectra:
+                s_meta = spectrum.metadata or {}
+                match = None
+                for j, m in enumerate(pool):
+                    if m.compound == s_meta.get('compound') and m.name == s_meta.get('name'):
+                        match = j
+                        break
+                if match is None:
+                    for j, m in enumerate(pool):
+                        if m.compound == s_meta.get('compound'):
+                            match = j
+                            break
+                if match is None:
+                    print(f"Warning: No matching metadata found for spectrum {s_meta.get('compound')}")
+                    sorted_metadata = None
+                    break
+                sorted_metadata.append(pool.pop(match))
+        elif loaded_metadata:
+            print(f"Warning: number of stored metadata entries ({len(loaded_metadata)}) does not match "
+                  f"number of loaded spectra ({len(loaded_spectra)}). Rebuilding metadata from spectra.")
+
+        if sorted_metadata is not None:
+            # Add spectra and use the stored (aligned) metadata
+            self.add_spectra(loaded_spectra, create_metadata=False)
             self.database_metadata = sorted_metadata
-        
-        # Add spectra to database
-        self.add_spectra(loaded_spectra) #, create_metadata=True)
+        else:
+            # Rebuild metadata from the spectra; the saved spectra already had the logged
+            # processing steps applied, so set the flags accordingly to avoid re-processing.
+            self.add_spectra(loaded_spectra, create_metadata=True)
+            operations = {step.get('operation') for step in self.processing_history}
+            for m in self.database_metadata:
+                if 'process_xas_spectra' in operations:
+                    m.processed = True
+                if 'resample_xas_spectra' in operations:
+                    m.resampled = True
         
             
     def save_to_h5(self, filepath: str, include_processing_history: bool = True) -> None:
@@ -661,7 +711,12 @@ class XASDatabase:
                             except (ValueError, TypeError):
                                 metadata_dict[key] = value
                         elif key in ['processed', 'resampled']:
-                            metadata_dict[key] = bool(value) if value in [True, False, 'True', 'False'] else value
+                            if isinstance(value, str) and value.strip().lower() in ('true', '1', 'false', '0'):
+                                metadata_dict[key] = value.strip().lower() in ('true', '1')
+                            elif isinstance(value, (bool, np.bool_, int, np.integer, float, np.floating)) and value in (0, 1):
+                                metadata_dict[key] = bool(value)
+                            else:
+                                metadata_dict[key] = value
                         elif key in ['glitches']:
                             lst = ast.literal_eval(value) if isinstance(value, str) else value
                             metadata_dict[key] = lst
@@ -889,10 +944,10 @@ class XASDatabase:
             return
         for spectrum, metadata in zip(self.spectra, self.database_metadata):
             glitch_mask = spectrum.glitch_mask
+            regions = []
             if glitch_mask is not None:# and len(glitch_mask) == len(spectrum.energy):
                 labeled_array, num_features = label(glitch_mask)
                 # Extract start and end indices for each labeled region
-                regions = []
                 for label_id in range(1, num_features + 1):  # Labels start from 1
                     indices = np.where(labeled_array == label_id)[0]
                     start, end = indices[0], indices[-1]
@@ -940,6 +995,23 @@ class XASDatabase:
         # Import GUI components
         from xasdenoise.xas_database.xas_database_gui import InteractiveDataProcessing
         
-        # Launch the GUI with the current database
-        self.gui = InteractiveDataProcessing(self.spectra)
+        # Launch the GUI with the current database. GUI edits are written to spectrum.metadata;
+        # the callback mirrors them into self.database_metadata so saves/exports are up to date.
+        self.gui = InteractiveDataProcessing(self.spectra, on_metadata_change=self._sync_gui_metadata)
         return self.gui
+
+    # Metadata fields the GUI edits on spectrum.metadata
+    _GUI_METADATA_FIELDS = ('glitches', 'normalized',
+                            'pre_edge_min_E', 'pre_edge_max_E', 'post_edge_min_E', 'post_edge_max_E',
+                            'pre_edge_fit_func', 'post_edge_fit_func')
+
+    def _sync_gui_metadata(self, spectra) -> None:
+        """Copy GUI-edited fields from spectrum.metadata into the matching database_metadata entries."""
+        import copy
+        for spectrum in spectra:
+            for i, s in enumerate(self.spectra):
+                if s is spectrum and i < len(self.database_metadata):
+                    for field_name in self._GUI_METADATA_FIELDS:
+                        if field_name in spectrum.metadata:
+                            setattr(self.database_metadata[i], field_name, copy.deepcopy(spectrum.metadata[field_name]))
+                    break

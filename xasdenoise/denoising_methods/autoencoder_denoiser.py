@@ -110,7 +110,9 @@ class AutoencoderDenoiser:
                 pass
             
         if TORCH_AVAILABLE and torch.cuda.is_available():
-            return f'cuda:{self.gpu_index}' if hasattr(self, 'gpu_index') else 'cuda'
+            if getattr(self, 'gpu_index', None) is not None and self.gpu_index >= 0:
+                return f'cuda:{self.gpu_index}'
+            return 'cuda'
         elif hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
             return 'mps'
         else:
@@ -160,7 +162,7 @@ class AutoencoderDenoiser:
         if self.device in ['cuda', 'mps']:
             try:
                 # Delete class attributes that might hold GPU memory
-                for attr in ["x_train", "y_train", "noise_train", "x_predict", "noise_redict", "model", "likelihood"]:
+                for attr in ["x_train", "y_train", "noise_train", "x_predict", "noise_predict", "model", "likelihood"]:
                     if hasattr(self, attr):
                         setattr(self, attr, None)
 
@@ -196,6 +198,12 @@ class AutoencoderDenoiser:
             torch.Tensor: Converted PyTorch tensor.
         """
         if arr is not None:
+            is_complex = arr.is_complex() if torch.is_tensor(arr) else np.iscomplexobj(arr)
+            if is_complex:
+                raise TypeError("AutoencoderDenoiser does not support complex-valued input; "
+                                "pass real-valued data (e.g. denoise real and imaginary parts separately).")
+            if np.ndim(arr) > 2:
+                raise ValueError(f"AutoencoderDenoiser expects 1D or 2D input, got array with {np.ndim(arr)} dimensions.")
             if isinstance(arr, bool):
                 return torch.tensor(arr, dtype=torch.bool).to(self.device)
             else:
@@ -421,6 +429,8 @@ class AutoencoderDenoiser:
             'best_val_loss': float('inf'),
             'patience_counter': 0,
             'best_model_state': None,
+            'best_model_loss': float('inf'),
+            'best_model_metric': None,
             'early_stopping_patience': early_stopping_patience
         }
     
@@ -475,7 +485,7 @@ class AutoencoderDenoiser:
                 y_batch, y_target_batch, mask_batch = batch
                 
                 # Apply preprocessing
-                y_batch, y_target_batch, mask_batch = self._preprocess_batch(
+                y_batch, y_target_batch, mask_batch, batch_loss_weights = self._preprocess_batch(
                     y_batch, y_target_batch, mask_batch, remove_padded_regions,
                     randomized_masking, loss_weights_dict
                 )
@@ -491,10 +501,10 @@ class AutoencoderDenoiser:
                 
                 # Compute loss
                 loss = criterion(outputs, y_target_batch)
-                
-                if loss_weights_dict['loss_weights'] is not None:
-                    loss = loss * loss_weights_dict['loss_weights']
-                
+
+                if batch_loss_weights is not None:
+                    loss = loss * batch_loss_weights
+
                 reconstruction_loss = (loss * mask_batch).sum() / mask_batch.sum()
                 
                 # Backward pass
@@ -513,20 +523,31 @@ class AutoencoderDenoiser:
     def _preprocess_batch(self, y_batch, y_target_batch, mask_batch,
                          remove_padded_regions, randomized_masking, loss_weights_dict):
         """Preprocess batch: remove padding, apply random masking."""
+        loss_weights = loss_weights_dict['loss_weights'] if loss_weights_dict is not None else None
         if remove_padded_regions and mask_batch is not None:
             nonzero = mask_batch.all(dim=0)
             y_batch = y_batch[:, nonzero]
             y_target_batch = y_target_batch[:, nonzero]
             mask_batch = mask_batch[:, nonzero]
-        
+            loss_weights = self._crop_loss_weights(loss_weights, nonzero)
+
         if randomized_masking and mask_batch is not None:
             if torch.rand(1).item() < 0.5:
                 nonzero = mask_batch.all(dim=0)
                 y_batch = y_batch[:, nonzero]
                 y_target_batch = y_target_batch[:, nonzero]
                 mask_batch = mask_batch[:, nonzero]
-        
-        return y_batch, y_target_batch, mask_batch
+                loss_weights = self._crop_loss_weights(loss_weights, nonzero)
+
+        return y_batch, y_target_batch, mask_batch, loss_weights
+
+    def _crop_loss_weights(self, loss_weights, nonzero):
+        """Crop loss weights along the last (energy) axis with the same column mask as the data."""
+        if loss_weights is None or loss_weights.dim() == 0:
+            return loss_weights
+        if loss_weights.shape[-1] == nonzero.shape[0]:
+            return loss_weights[..., nonzero]
+        return loss_weights
     
     def _apply_data_augmentation(self, y_batch, y_target_batch):
         """Apply data augmentation to batch."""
@@ -549,13 +570,14 @@ class AutoencoderDenoiser:
                 y_batch = y_batch[:, nonzero]
                 y_target_batch = y_target_batch[:, nonzero]
                 mask_batch = mask_batch[:, nonzero]
-                
+                batch_loss_weights = self._crop_loss_weights(loss_weights_dict['loss_weights'], nonzero)
+
                 outputs = self.autoencoder_model(y_batch)
-                
+
                 # Reconstruction loss
                 loss = criterion(outputs, y_target_batch)
-                if loss_weights_dict['loss_weights'] is not None:
-                    loss = loss * loss_weights_dict['loss_weights']
+                if batch_loss_weights is not None:
+                    loss = loss * batch_loss_weights
                 reconstruction_loss = (loss * mask_batch).sum() / mask_batch.sum()
                 
                 val_loss += reconstruction_loss.item()
@@ -588,8 +610,15 @@ class AutoencoderDenoiser:
         
         if epoch_loss < metrics['best_loss']:
             metrics['best_loss'] = epoch_loss
-            training_state['best_model_state'] = self.autoencoder_model.state_dict().copy()
-        
+
+        # Select the best model by validation loss when available, otherwise by training loss
+        monitor_name = 'val_loss' if val_loss is not None else 'train_loss'
+        monitor_loss = val_loss if val_loss is not None else epoch_loss
+        if monitor_loss < training_state.get('best_model_loss', float('inf')):
+            training_state['best_model_loss'] = monitor_loss
+            training_state['best_model_metric'] = monitor_name
+            training_state['best_model_state'] = {k: v.detach().clone() for k, v in self.autoencoder_model.state_dict().items()}
+
         if val_loss is not None:
             if val_loss < training_state['best_val_loss']:
                 training_state['best_val_loss'] = val_loss
@@ -628,7 +657,7 @@ class AutoencoderDenoiser:
         if training_state['best_model_state'] is not None:
             best_path = save_path.replace('.pth', '_best.pth')
             torch.save(training_state['best_model_state'], best_path)
-            print(f"Best model saved to {best_path} (val_loss: {training_state['best_val_loss']:.8f})")
+            print(f"Best model saved to {best_path} ({training_state.get('best_model_metric', 'loss')}: {training_state.get('best_model_loss', float('nan')):.8f})")
         
         # Save training metrics
         metrics_path = save_path.replace('.pth', '_training_metrics.pkl')
@@ -713,15 +742,19 @@ class AutoencoderDenoiser:
             
         else:
             # downsample the training data
-            num_samples = np.min([downsampling_pts, len(self.x_train0)]).astype(int)        
-            self.x_train0, self.y_train0 = downsample_data(self.x_train0, self.y_train0,
-                                                            method=downsampling_method, 
-                                                            num_samples=num_samples, 
+            num_samples = np.min([downsampling_pts, len(self.x_train0)]).astype(int)
+            x_orig, y_orig = self.x_train0, self.y_train0
+            self.x_train0, self.y_train0 = downsample_data(x_orig, y_orig,
+                                                            method=downsampling_method,
+                                                            num_samples=num_samples,
                                                             smoothness=smoothness)
-            
-            # denoise the downsampled data
-            y_denoised, y_error, y_noise = self.denoise()
-            
+
+            # denoise the downsampled data (restore originals afterwards so repeated calls don't re-downsample)
+            try:
+                y_denoised, y_error, y_noise = self.denoise()
+            finally:
+                self.x_train0, self.y_train0 = x_orig, y_orig
+
         return y_denoised, y_error, y_noise
         
     def denoise(self):
@@ -736,6 +769,11 @@ class AutoencoderDenoiser:
         x = self.x_train0
         y = self.y_train0
         x_predict = self.x_predict0
+        if np.iscomplexobj(y):
+            raise TypeError("AutoencoderDenoiser does not support complex-valued input; "
+                            "pass real-valued data (e.g. denoise real and imaginary parts separately).")
+        if np.ndim(y) != 2:
+            raise ValueError(f"AutoencoderDenoiser.denoise expects 2D y with shape (n_energy, n_spectra), got shape {np.shape(y)}.")
         y = torch.tensor(y, dtype=torch.float32).to(self.device)
         
         # swap x and time axes

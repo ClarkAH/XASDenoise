@@ -134,7 +134,9 @@ class DataPreprocessor:
             y_avg = np.mean(y, axis=1)
             edge = self._get_edge_energy(x, y, spectrum_obj)
             baseline_step_func = self.config.get('baseline_step_func', 'tanh')
-            baseline = baseline_estimation.fit_edge_step(x, y_avg, edge, step_function=baseline_step_func)[:, None]
+            baseline = baseline_estimation.fit_edge_step(
+                x, y_avg, edge, step_function=baseline_step_func,
+                normalized=self.config.get('baseline_data_normalized', True))[:, None]
             
         elif method == 'step_not_normalized':
             y_avg = np.mean(y, axis=1)
@@ -148,10 +150,13 @@ class DataPreprocessor:
             )[:, None]
             
         elif method == 'poly':
-            baseline = baseline_estimation.estimate_polynomial_baseline(x, y)[:, None]
-            
+            # pybaselines expects 1D data: use time-averaged data (as for 'step')
+            y_avg = np.mean(y, axis=1)
+            baseline = baseline_estimation.estimate_polynomial_baseline(x, y_avg)[:, None]
+
         elif method == 'smooth':
-            baseline = baseline_estimation.estimate_smooth_baseline(x, y)[:, None]
+            y_avg = np.mean(y, axis=1)
+            baseline = baseline_estimation.estimate_smooth_baseline(x, y_avg)[:, None]
             
         else:
             raise ValueError(f"Unknown baseline method: {method}")

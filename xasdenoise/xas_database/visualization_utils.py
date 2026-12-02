@@ -78,7 +78,6 @@ def displace_spectra_vertically(fig: plt.Figure, offset_increment: float = 0.3) 
     ylim[1] += num_spectra * offset_increment
     
     # adjust edge and descriptor vlines
-    vlines_labels = []
     vlines = [child for child in ax.get_children() if isinstance(child, LineCollection) and hasattr(child, '_is_descriptor_line')]
     for vline in vlines:
         try:
@@ -442,14 +441,14 @@ def plot_spectrum_time_instances(
     label = getattr(data, 'compound', '__nolegend__')
     crop = get_crop(data.energy, data.edge, crop_min or 0, crop_max or 0) if crop_min or crop_max else None
 
+    if time_binning_size is not None:
+        data = data.copy()
+        data.bin_time_instances(time_binning_size)
+
     if time_instance_number is not None:
         time_indices = np.linspace(0, data.spectrum.shape[1]-1, time_instance_number).astype(int)
     else: 
         time_indices = None
-        
-    if time_binning_size is not None:
-        data = data.copy()
-        data.bin_time_instances(time_binning_size)
                 
     spectrum_plot(data.energy, data.spectrum, label, crop, time_indices)
     finalize_plot(displace_time_vertically=True, vertical_displacement_offset=vertical_displacement_offset)

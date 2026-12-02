@@ -194,5 +194,6 @@ class XASMetadata:
     
     def copy(self) -> 'XASMetadata':
         """Create a deep copy of the metadata."""
-        return XASMetadata().from_dict(self.to_dict())
+        import copy
+        return copy.deepcopy(self)
     

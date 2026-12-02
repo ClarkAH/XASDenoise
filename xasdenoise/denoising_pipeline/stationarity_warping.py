@@ -145,7 +145,8 @@ class DataWarper:
         original_verbose = self.interpolator.verbose
         self.interpolator.verbose = 0
         
-        noise_warped = self.interpolator.interpolate(noise)
+        # Noise std is reduced by sqrt(n) when n points are averaged into a bin
+        noise_warped = self.interpolator.interpolate(noise, is_noise=True)
         smoothness_warped = self.interpolator.interpolate(smoothness)
         data_mask_warped = self.interpolator.interpolate(data_mask)
         y_reference_warped = self.interpolator.interpolate(y_reference)
@@ -191,7 +192,7 @@ class DataWarper:
         if y_error is not None:
             y_error_warped = self.interpolator.uninterpolate(y_error)
         if noise is not None:
-            noise_warped = self.interpolator.uninterpolate(noise)
+            noise_warped = self.interpolator.uninterpolate(noise, is_noise=True)
 
         self.interpolator.verbose = original_verbose
         
