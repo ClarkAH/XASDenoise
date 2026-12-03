@@ -219,16 +219,33 @@ class Regridder:
         return np.concatenate([[xn[0] - (mids[0] - xn[0])], mids, [xn[-1] + (xn[-1] - mids[-1])]])
 
     def _build_bin(self):
+        """Mean of the original points in each target cell.
+
+        A point lying exactly on the boundary between two cells (within floating-point rounding)
+        is shared between them with half weight each. Previously the cells were half-open, so
+        when the original points coincided with the cell edges (e.g. a 1 eV target grid on 0.1 eV
+        data) every cell took the point on its lower edge but not the one on its upper edge: the
+        cell's points were centred half an original step low, biasing sloped data by
+        0.5 * step * slope.
+        """
         x = self._x
         edges = self._cell_edges()
-        lo = np.searchsorted(x, edges[:-1], side='left')
-        hi = np.searchsorted(x, edges[1:], side='left')
+        dx = np.diff(x)
+        dx = dx[dx > 0]
+        tol = 1e-9 * (float(np.median(dx)) if dx.size else 1.0)   # "on the edge": rounding level
+        lo = np.searchsorted(x, edges[:-1] - tol, side='left')
+        hi = np.searchsorted(x, edges[1:] + tol, side='right')
         rows, cols, vals, empty = [], [], [], []
         for i, (a, b) in enumerate(zip(lo, hi)):
             if not self.valid[i]:
                 continue
             if b > a:
-                rows += [i] * (b - a); cols += list(range(a, b)); vals += [1.0 / (b - a)] * (b - a)
+                xs = x[a:b]
+                w = np.ones(b - a)
+                w[np.abs(xs - edges[i]) <= tol] = 0.5        # on the lower boundary
+                w[np.abs(xs - edges[i + 1]) <= tol] = 0.5    # on the upper boundary
+                w /= w.sum()
+                rows += [i] * (b - a); cols += list(range(a, b)); vals += list(w)
             else:
                 empty.append(i)
         r, c, v = self._linear_rows(empty)

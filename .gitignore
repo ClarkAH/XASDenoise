@@ -1,0 +1,11 @@
+# Python caches
+__pycache__/
+*.py[cod]
+
+# packaging / editable installs (pip install -e . creates XASDenoise.egg-info/)
+*.egg-info/
+build/
+dist/
+
+# notebooks
+.ipynb_checkpoints/

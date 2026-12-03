@@ -93,12 +93,14 @@ class RegularDenoiser:
     # define_methods which take the whole 2D data into account when denoising instead of looping over individual spectra
     METHODS_2D = ['non_local_means_2d', 'total_variation_2d', 'pca', 'gaussian_filter_2d', 'uniform_filter_2d', 'robust_pca']
     
-    def __init__(self, method_name="butterworth", **params):
+    def __init__(self, method_name="butterworth", print_params=True, **params):
         """
         Initialize the RegularDenoiser with the specified denoising method.
 
         Args:
             method_name (str): Name of the denoising method to use.
+            print_params (bool): Print the method and its parameters on creation (default True).
+                Set False when the denoiser is created inside other code (e.g. a batch run).
             **params: Additional parameters for the denoising method.
         """
         
@@ -122,9 +124,10 @@ class RegularDenoiser:
         self.optimize_params_find_tv_lambda = False
         
         
-        print(f"Denoising using method {self.method_name}, with the following parameters")
-        for param, value in self.params.items():
-            print(f"  {param}: {value}")
+        if print_params:
+            print(f"Denoising using method {self.method_name}, with the following parameters")
+            for param, value in self.params.items():
+                print(f"  {param}: {value}")
     
     def _clean_model(self):
         """

@@ -57,22 +57,22 @@ class Spectrum:
         else:
             self.data_mask = data_mask
         
-        # Metadata dictionary
-        self.metadata = metadata
-        if metadata is None:
-            self.metadata = {}
-            self.metadata.setdefault('edge_step_func', 'tanh')
-            self.metadata.setdefault('pre_edge_min_E', -np.inf)  # in eV relative to edge
-            self.metadata.setdefault('pre_edge_max_E', -30)  # in eV relative to edge
-            self.metadata.setdefault('pre_edge_fit_func', 'V')  # in eV relative to edge
-            self.metadata.setdefault('post_edge_min_E', 30)  # in eV relative to edge
-            self.metadata.setdefault('post_edge_max_E', np.inf)  # in eV relative to edge
-            self.metadata.setdefault('post_edge_fit_func', 'V')  # in eV relative to edge
-            
-            self.metadata.setdefault('compound', None)
-            self.metadata.setdefault('element', None)
-            self.metadata.setdefault('edge_type', None)
-            
+        # Metadata dictionary: the defaults below fill in any keys missing from the given
+        # metadata (previously they were applied only when no metadata was given at all, so
+        # passing e.g. just the element dropped the edge-region and step-function defaults)
+        self.metadata = {} if metadata is None else metadata
+        self.metadata.setdefault('edge_step_func', 'tanh')
+        self.metadata.setdefault('pre_edge_min_E', -np.inf)  # in eV relative to edge
+        self.metadata.setdefault('pre_edge_max_E', -30)  # in eV relative to edge
+        self.metadata.setdefault('pre_edge_fit_func', 'V')  # in eV relative to edge
+        self.metadata.setdefault('post_edge_min_E', 30)  # in eV relative to edge
+        self.metadata.setdefault('post_edge_max_E', np.inf)  # in eV relative to edge
+        self.metadata.setdefault('post_edge_fit_func', 'V')  # in eV relative to edge
+
+        self.metadata.setdefault('compound', None)
+        self.metadata.setdefault('element', None)
+        self.metadata.setdefault('edge_type', None)
+
         
         # Populate metadata using xraydb if available
         self.populate_metadata()

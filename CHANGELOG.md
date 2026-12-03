@@ -2,6 +2,22 @@
 
 All notable changes to this fork of XASDenoise are listed here.
 
+## [Unreleased] — Changes needed by ProQexafs v2
+
+### New: `RegularDenoiser(..., print_params=True)`
+- The denoiser printed its method and parameters on creation in every case. With `print_params=False` it stays silent, for use inside other code such as ProQexafs batch processing. The default is unchanged (it still prints).
+
+### Fixed: `'bin'` regridding was biased when data points fall exactly on cell edges
+- **The problem:** cells were half-open, so a point on the boundary between two cells always went to the upper cell. When the original points coincide with the cell edges (e.g. 0.1 eV data on a 1 eV grid), every cell took the point on its lower edge but not the one on its upper edge. The cell's points were then centred half an original step low, so sloped data was biased by 0.5 × step × slope. On a line of slope 0.01 per eV regridded from 0.1 eV to 1 eV steps, the error was 5e-4 at every point.
+- **The fix:** a point on a cell boundary (within rounding) is shared between the two cells, with half weight in each. A straight line is now reproduced exactly (error 4e-16).
+- **Unchanged otherwise:** data with no points exactly on the cell edges gives the same plain cell mean as before.
+
+### Added: `.gitignore`
+- Ignores Python caches, build output and `*.egg-info/`. An editable install (`pip install -e .`) creates `XASDenoise.egg-info/` next to `setup.py`, and it must stay there for the install to work.
+
+### Fixed: `Spectrum` metadata defaults are applied whenever a key is missing
+- The defaults (`edge_step_func`, pre/post-edge regions and fit functions, `compound`, `element`, `edge_type`) were applied only when no metadata was given. Passing any metadata, for example only the element and edge, silently dropped them, and the baseline options that use them could then fail. Defaults now fill in any missing keys; given values are kept. Calls without metadata behave as before.
+
 ## [Unreleased] — Default softening energy 10 eV; tutorial notebooks
 
 ### Changed: default `kspace_softening_energy` is now 10 eV (was 30 eV)
