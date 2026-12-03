@@ -55,7 +55,7 @@ class AutoencoderDenoiser:
         if not TORCH_AVAILABLE:
             raise ImportError(
                 "PyTorch is required for AutoencoderDenoiser but not available. "
-                "Install with: pip install torch"
+                "Install with: pip install torch  (or install XASDenoise with the 'ml' extra)"
             )
         
         self.model_type = model_type

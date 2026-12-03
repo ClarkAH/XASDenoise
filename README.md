@@ -28,6 +28,13 @@ cd XASDenoise
 pip install -e .
 ```
 
+The machine-learning denoisers (Gaussian process, autoencoder) need PyTorch and GPyTorch, which are
+an optional extra:
+
+```
+pip install -e ".[ml]"
+```
+
 ## Examples & Data
 
 The repository includes:
@@ -52,7 +59,8 @@ The repository includes:
 ## Requirements
 
 * Python >= 3.11
-* See [`requirements.txt`](requirements.txt) for core dependencies
+* See [`requirements.txt`](requirements.txt) for core dependencies (minimum versions; newer versions work)
+* Optional, for the machine-learning denoisers: [`requirements-ml.txt`](requirements-ml.txt) (PyTorch, GPyTorch)
 
 ---
 

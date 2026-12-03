@@ -1,27 +1,34 @@
 from setuptools import setup, find_packages
 import os
 
-# Read requirements from requirements.txt
-def read_requirements():
-    with open("requirements.txt", "r") as f:
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def read_requirements(name="requirements.txt"):
+    """Requirement lines of a requirements file (comments and blank lines skipped)."""
+    with open(os.path.join(HERE, name), "r") as f:
         return [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
-# Build-time toggles (full by default)
-# Full installation with examples and pytorch (default):
+
+# Installation options
+#
+# Core installation (regular denoisers, regridding, preprocessing, examples):
 #     pip install .
-# To avoid installing pytorch: 
-#     XASDENOISE_WITH_ML=0 pip install .
-# To avoid installing example scripts and data:
+# With the machine-learning denoisers (Gaussian process, autoencoder), which need PyTorch and GPyTorch:
+#     pip install ".[ml]"
+#   (the previous switch still works too:  XASDENOISE_WITH_ML=1 pip install .)
+# Without the example scripts and data:
 #     XASDENOISE_WITH_EXAMPLES=0 pip install .
-# Exclude both:
-#     XASDENOISE_WITH_ML=0 XASDENOISE_WITH_EXAMPLES=0 pip install .
-WITH_TORCH = os.getenv("XASDENOISE_WITH_ML", "1") == "1"
+#
+# The requirements are minimum versions (requirements.txt, requirements-ml.txt); newer versions are used
+# when available.
+WITH_ML = os.getenv("XASDENOISE_WITH_ML", "0") == "1"
 WITH_EXAMPLES = os.getenv("XASDENOISE_WITH_EXAMPLES", "1") == "1"
 
 install_requires = read_requirements()
-if not WITH_TORCH:
-    # drop torch/gpytorch if they are in requirements.txt
-    install_requires = [req for req in install_requires if not req.split("==")[0].lower().startswith(("torch", "gpytorch"))]
+ml_requires = read_requirements("requirements-ml.txt")
+if WITH_ML:
+    install_requires = install_requires + ml_requires
 
 # Exclude examples package when requested
 exclude_pkgs = ["xasdenoise.examples*"] if not WITH_EXAMPLES else []
@@ -34,6 +41,7 @@ setup(
     author_email="tomasaiduk@gmail.com",
     packages=find_packages(include=["xasdenoise", "xasdenoise.*"], exclude=exclude_pkgs),
     install_requires=install_requires,
+    extras_require={"ml": ml_requires},
     include_package_data=WITH_EXAMPLES,
     python_requires=">=3.11",
     license="MIT",
@@ -41,5 +49,6 @@ setup(
         "Intended Audience :: Science/Research",
         "License :: OSI Approved :: MIT License",
         "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
     ],
 )

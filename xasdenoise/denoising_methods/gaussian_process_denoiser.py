@@ -69,13 +69,13 @@ class GPDenoiser:
         if not TORCH_AVAILABLE:
             raise ImportError(
                 "PyTorch is required for GPDenoiser but not available. "
-                "Install with: pip install torch"
+                "Install with: pip install torch gpytorch  (or install XASDenoise with the 'ml' extra)"
             )
         
         if not GPYTORCH_AVAILABLE:
             raise ImportError(
                 "GPyTorch is required for GPDenoiser but not available. "
-                "Install with: pip install gpytorch"
+                "Install with: pip install gpytorch  (or install XASDenoise with the 'ml' extra)"
             )
             
         # Training parameters

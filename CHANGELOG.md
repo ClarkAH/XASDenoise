@@ -2,6 +2,28 @@
 
 All notable changes to this fork of XASDenoise are listed here.
 
+## [Unreleased] — Minimum-version requirements; PyTorch optional
+
+### Changed: requirements are minimum versions instead of exact pins
+- **The problem:** `requirements.txt` pinned exact versions (`numpy==2.2.5`, `scipy==1.16.1`, ...). Installing
+  XASDenoise into an existing environment, or as a dependency of another package (ProQexafs), downgraded
+  numpy, scipy, h5py and others, and could conflict with anything needing newer versions.
+- **The change:** every pin became a lower bound at the previously pinned version (`numpy>=2.2.5`, ...),
+  so the versions that were tested remain the minimum and newer versions are allowed.
+- **Checked:** the same set of operations (nine regular denoisers through the pipeline, baseline
+  removal incl. pybaselines, k-space warping, parameter optimisation, `xas_grid` / `soft_kspace_grid`,
+  all regridding methods with noise propagation) gives identical results, within 1e-13, with the
+  previously pinned versions and with the newest available (numpy 2.5.5, scipy 1.18.1, pandas 3.1.2,
+  scikit-learn 1.9.1, scikit-image 0.26.0, statsmodels 0.15.0, numba 0.68.1, PyWavelets 1.10.0,
+  plotly 7.2.0). The example notebooks that do not need PyTorch run with the newest versions.
+
+### Changed: PyTorch and GPyTorch are an optional extra (`ml`)
+- They are only needed by the Gaussian-process and autoencoder denoisers, which already import them
+  conditionally and raise a clear error when they are missing. They are now in `requirements-ml.txt` and
+  installed with `pip install ".[ml]"` (or, as before, `XASDENOISE_WITH_ML=1 pip install .`).
+- **Different from before:** a plain `pip install .` no longer installs PyTorch (it used to by default).
+  Everything except those two denoisers works without it.
+
 ## [Unreleased] — Grids that start and end at their limits (needed by ProQexafs v2)
 
 ### New: `fit_limits` option for `xas_grid`, `soft_kspace_grid` and `grid_from_step_function`
