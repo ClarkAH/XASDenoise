@@ -65,7 +65,7 @@ def soft_k_inverse(ks, softening_energy):
 # Grid generators
 # ----------------------------------------------------------------------------
 
-def grid_from_step_function(step_function, e_min, e_max, e0=0.0, oversampling=40):
+def grid_from_step_function(step_function, e_min, e_max, e0=0.0, oversampling=40, fit_limits=False):
     """
     Build a grid whose local step size follows ``step_function``.
 
@@ -74,11 +74,21 @@ def grid_from_step_function(step_function, e_min, e_max, e0=0.0, oversampling=40
     Where step(E) is proportional to dE/dk (constant-k region) the points are exactly
     uniform in k.
 
+    With ``fit_limits`` the grid instead starts exactly at ``e_min`` and ends exactly at ``e_max``:
+    the points are equally spaced in u between u(e_min) and u(e_max), with a whole number of
+    steps, so every step is the nominal step times the same factor (1 + eps), with |eps| at most
+    half a step divided by the number of steps (e.g. < 0.1 % for 800 points). All steps stay
+    uniform (no short first or last step) and constant-k regions stay exactly uniform in k, with
+    k_step scaled by the same factor; E0 is then in general not a grid point.
+
     Args:
         step_function (callable): step size (eV, > 0) as a function of dE = E - E0 (array in, array out).
         e_min, e_max (float): grid limits relative to E0 (eV), e_min < 0 < e_max not required.
         e0 (float): edge energy (eV). The returned grid is e0 + dE.
         oversampling (int): integration points per smallest step.
+        fit_limits (bool): start and end the grid exactly at ``e0 + e_min`` and ``e0 + e_max``
+            (see above). Default False: anchored on E0, the grid stops at the last whole step
+            inside the limits.
 
     Returns:
         np.ndarray: absolute energy grid (eV), strictly increasing.
@@ -97,6 +107,11 @@ def grid_from_step_function(step_function, e_min, e_max, e0=0.0, oversampling=40
     u = np.concatenate([[0.0], np.cumsum(0.5 * (inv_h[1:] + inv_h[:-1]) * np.diff(d))])
     u -= np.interp(0.0, d, u)                      # anchor: u(E0) = 0
     u_min, u_max = np.interp([e_min, e_max], d, u)
+    if fit_limits:
+        n_steps = max(1, int(round(u_max - u_min)))
+        dE = np.interp(np.linspace(u_min, u_max, n_steps + 1), u, d)
+        dE[0], dE[-1] = e_min, e_max                 # exactly, without interpolation rounding
+        return e0 + dE
     n = np.arange(np.ceil(u_min - 1e-9), np.floor(u_max + 1e-9) + 1)
     dE = np.interp(n, u, d)
     dE[n == 0] = 0.0
@@ -113,7 +128,7 @@ def _ramp(d, boundary, width):
 
 def xas_grid(e0=0.0, e_min=-200.0, pre_edge_end=-30.0, pre_edge_step=5.0,
              xanes_end=50.0, xanes_step=0.1, k_step=0.05, k_max=None, e_max=None,
-             transition_width=10.0):
+             transition_width=10.0, fit_limits=False):
     """
     Conventional XAS region grid with smooth step-size transitions.
 
@@ -139,6 +154,9 @@ def xas_grid(e0=0.0, e_min=-200.0, pre_edge_end=-30.0, pre_edge_step=5.0,
         k_max (float): end of the grid in k (1/A). Alternative to ``e_max``.
         e_max (float): end of the grid relative to E0 (eV). Alternative to ``k_max``.
         transition_width (float): width (eV) of the smooth step-size transitions.
+        fit_limits (bool): start and end exactly at ``e_min`` and ``e_max`` (or ``k_max``) with a
+            whole number of uniform steps, all scaled by the same small factor (see
+            :func:`grid_from_step_function`). Default False: anchored on E0.
 
     Returns:
         np.ndarray: absolute energy grid (eV).
@@ -165,7 +183,7 @@ def xas_grid(e0=0.0, e_min=-200.0, pre_edge_end=-30.0, pre_edge_step=5.0,
         s2 = _ramp(d, xanes_end, w)
         return np.exp((1 - s1) * log_pre + s1 * ((1 - s2) * log_xanes + s2 * log_exafs))
 
-    return grid_from_step_function(step, e_min, e_max, e0=e0)
+    return grid_from_step_function(step, e_min, e_max, e0=e0, fit_limits=fit_limits)
 
 
 def plateau_step_function(min_step, k_step=0.05, plateau=(-20.0, 40.0), transition_width=10.0,
@@ -224,7 +242,7 @@ def step_coordinate(step_function, dE, oversampling=40):
 
 def soft_kspace_grid(e0=0.0, e_min=-200.0, e_max=None, k_max=None, k_step=0.05,
                      softening_energy=None, edge_step=0.1, min_step=None,
-                     plateau=(-20.0, 40.0), transition_width=10.0):
+                     plateau=(-20.0, 40.0), transition_width=10.0, fit_limits=False):
     """
     Grid based on the softened, reflected k-space coordinate :func:`soft_k`.
 
@@ -253,6 +271,9 @@ def soft_kspace_grid(e0=0.0, e_min=-200.0, e_max=None, k_max=None, k_step=0.05,
         min_step (float): minimum energy step (eV) on the XANES plateau. Enables plateau mode.
         plateau (tuple): (start, end) of the plateau relative to E0 (eV).
         transition_width (float): width (eV) of the step-size transitions at the plateau edges.
+        fit_limits (bool): start and end exactly at ``e_min`` and ``e_max`` (or ``k_max``) with a
+            whole number of uniform steps, all scaled by the same small factor (see
+            :func:`grid_from_step_function`). Default False: anchored on E0.
 
     Returns:
         np.ndarray: absolute energy grid (eV).
@@ -268,6 +289,11 @@ def soft_kspace_grid(e0=0.0, e_min=-200.0, e_max=None, k_max=None, k_step=0.05,
         if softening_energy is None:
             softening_energy = 0.5 * ETOK * (edge_step / k_step) ** 2
         ks_min, ks_max = soft_k([e_min, e_max], softening_energy)
+        if fit_limits:
+            n_steps = max(1, int(round((ks_max - ks_min) / k_step)))
+            grid = e0 + soft_k_inverse(np.linspace(ks_min, ks_max, n_steps + 1), softening_energy)
+            grid[0], grid[-1] = e0 + e_min, e0 + e_max
+            return grid
         n = np.arange(np.ceil(ks_min / k_step - 1e-9), np.floor(ks_max / k_step + 1e-9) + 1)
         return e0 + soft_k_inverse(n * k_step, softening_energy)
 
@@ -275,7 +301,7 @@ def soft_kspace_grid(e0=0.0, e_min=-200.0, e_max=None, k_max=None, k_step=0.05,
     step = plateau_step_function(min_step, k_step, plateau=plateau,
                                  transition_width=transition_width,
                                  softening_energy=0.0 if softening_energy is None else softening_energy)
-    return grid_from_step_function(step, e_min, e_max, e0=e0)
+    return grid_from_step_function(step, e_min, e_max, e0=e0, fit_limits=fit_limits)
 
 
 # Grid-locking of point estimators of the edge position (half-step energy, energy at fixed mu):

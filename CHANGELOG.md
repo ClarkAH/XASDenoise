@@ -2,6 +2,13 @@
 
 All notable changes to this fork of XASDenoise are listed here.
 
+## [Unreleased] — Grids that start and end at their limits (needed by ProQexafs v2)
+
+### New: `fit_limits` option for `xas_grid`, `soft_kspace_grid` and `grid_from_step_function`
+- **The problem:** the grids are anchored on E0 (a point lies exactly on E0) and stop at the last whole step inside `e_min`/`e_max`. Asking for 8140-9100 eV around a Ni K edge (E0 = 8344.3 eV, 2 eV pre-edge steps) gave a grid from 8141.8 to 9097.7 eV.
+- **The option:** with `fit_limits=True` the grid starts exactly at `e_min` and ends exactly at `e_max`, with a whole number of steps between them. Every step is the nominal step times the same factor (1 + eps), |eps| <= 0.5 / number of steps (0.06 % for the 820-point grid above: 2.0012 eV pre-edge steps). All steps stay uniform, with no short first or last step, and constant-k regions stay exactly uniform in k (k_step scaled by the same factor). E0 is then in general not a grid point.
+- **Unchanged by default:** `fit_limits=False` gives the same grids as before.
+
 ## [Unreleased] — Changes needed by ProQexafs v2
 
 ### New: `RegularDenoiser(..., print_params=True)`
