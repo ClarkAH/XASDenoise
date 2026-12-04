@@ -122,6 +122,16 @@ class RegularDenoiser:
         self.optimize_params_gd_lr = 0.01
         self.optimize_params_scale_tv_lambda_by_noise = False
         self.optimize_params_find_tv_lambda = False
+        # objective of the optimisation (see optimize_denoiser_params):
+        #   'tv'               - fidelity to the noisy data + tv_lambda x total variation (the original)
+        #   'cross_validation' - predict a neighbouring spectrum (needs two or more spectra)
+        #   'discrepancy'      - residual consistent with the given noise (chi^2 = discrepancy_target)
+        #   'auto'             - cross_validation with two or more spectra, else discrepancy (with
+        #                        noise), else tv
+        self.optimize_params_objective = 'tv'
+        self.optimize_params_discrepancy_target = 1.0
+        self.optimize_params_max_spectra = 30   # spectra used by cross_validation (evenly spread)
+        self.optimize_params_report = None      # what the last optimisation did (objective, grid, losses)
         
         
         if print_params:
@@ -757,6 +767,11 @@ class RegularDenoiser:
         Returns:
             dict: Optimized parameters.
         """
+        objective = self._resolve_objective(y, noise)
+        if objective in ('cross_validation', 'discrepancy'):
+            self.params = self._optimize_noise_based(x, y, noise, denoising_method, objective)
+            return self.params
+
         if self.optimize_params_scale_tv_lambda_by_noise and noise is not None:
             self.optimize_params_tv_lambda_scaling = np.mean(noise[:])
         else:
@@ -798,6 +813,123 @@ class RegularDenoiser:
         return self.params
     
     
+    # ------------------------------------------------------------------ noise-based objectives
+    def _resolve_objective(self, y, noise):
+        """The objective to use ('auto' resolved for these data)."""
+        objective = str(self.optimize_params_objective or 'tv').lower()
+        valid = ('tv', 'cross_validation', 'discrepancy', 'auto')
+        if objective not in valid:
+            raise ValueError(f"optimize_params_objective must be one of {valid}, got {objective!r}")
+        if self.method_name.lower() in self.METHODS_2D and objective != 'tv':
+            raise ValueError("the noise-based objectives are for 1D methods; use 'tv' for 2D methods")
+        n_spectra = 1 if np.ndim(y) == 1 else np.shape(y)[1]
+        if objective == 'auto':
+            objective = ('cross_validation' if n_spectra >= 2 else
+                         'discrepancy' if noise is not None else 'tv')
+        if objective == 'cross_validation' and n_spectra < 2:
+            raise ValueError("cross_validation needs two or more spectra (of the same sample); use "
+                             "'discrepancy' (with noise) for a single spectrum")
+        if objective == 'discrepancy' and noise is None:
+            raise ValueError("the discrepancy objective needs the noise of the data")
+        return objective
+
+    def _candidates(self, value, bounds):
+        """Grid of trial values: geometric for positive floats (fine where the smoothing is strong),
+        linear otherwise; whole numbers for integer parameters."""
+        lo, hi = bounds
+        n = int(self.optimize_params_grid_num)
+        if isinstance(value, (int, np.integer)) and not isinstance(value, bool):
+            grid = np.geomspace(max(lo, 1), hi, n) if lo > 0 else np.linspace(lo, hi, n)
+            return np.unique(np.round(grid).astype(int))
+        return np.geomspace(lo, hi, n) if lo > 0 else np.linspace(lo, hi, n)
+
+    def _optimize_noise_based(self, x, y, noise, denoising_method, objective):
+        """
+        Choose the parameters from the noise in the data, not from a smoothness weight.
+
+        cross_validation: every spectrum used is denoised and compared with a neighbouring spectrum,
+            which measures the same signal with independent noise. The mean squared difference is
+            (distortion)^2 + (noise left) + a constant, so its minimum is the best balance between
+            smoothing and distortion; no noise estimate is needed. For a time series the
+            neighbours differ slightly, which only adds to the constant when the change is slow.
+        discrepancy: the residual of each spectrum should be consistent with its noise: the
+            parameters whose mean (residual / noise)^2 is closest to optimize_params_discrepancy_target.
+
+        Losses are computed in the original units of the data (the denoiser normalises each spectrum
+        separately). Parameters are optimised one after the other over their bounds; the result and
+        the losses of every trial are stored in ``optimize_params_report``.
+        """
+        y = np.asarray(y, float)
+        if y.ndim == 1:
+            y = y[:, None]
+        y_mean, y_range = self.norm_params.get('y', (np.zeros(y.shape[1]), np.ones(y.shape[1])))
+        y_orig = y * y_range + y_mean
+        sigma = None
+        if noise is not None:
+            sigma = np.asarray(noise, float)
+            if sigma.ndim == 1:
+                sigma = np.broadcast_to(sigma[:, None], y.shape)
+            if sigma.shape != y.shape:
+                sigma = None if objective == 'cross_validation' else np.broadcast_to(
+                    np.nanmean(sigma, axis=1)[:, None], y.shape)
+        n = y.shape[1]
+        if objective == 'cross_validation':
+            starts = np.unique(np.linspace(0, n - 2, min(n - 1, int(self.optimize_params_max_spectra))).astype(int))
+            cols = np.unique(np.concatenate([starts, starts + 1]))
+        else:
+            cols = np.unique(np.linspace(0, n - 1, min(n, int(self.optimize_params_max_spectra))).astype(int))
+        pos = {c: i for i, c in enumerate(cols)}
+        weights = None
+        if sigma is not None:
+            w = 1.0 / np.maximum(sigma[:, cols], 1e-300) ** 2
+            weights = w / np.mean(w)
+
+        def denoise_cols(params):
+            out = np.empty((y.shape[0], len(cols)))
+            for i, c in enumerate(cols):
+                out[:, i] = np.asarray(denoising_method(x, y[:, [c]], **params), float).reshape(-1)
+            return out * y_range[cols] + y_mean[cols]
+
+        def loss(params):
+            d = denoise_cols(params)
+            if objective == 'discrepancy':
+                chi2 = np.mean(((y_orig[:, cols] - d) / sigma[:, cols]) ** 2)
+                return abs(chi2 - self.optimize_params_discrepancy_target), chi2
+            terms = []
+            for a in starts:
+                b = a + 1
+                for src, tgt in ((a, b), (b, a)):
+                    r2 = (d[:, pos[src]] - y_orig[:, tgt]) ** 2
+                    terms.append(np.mean(r2 * weights[:, pos[tgt]]) if weights is not None else np.mean(r2))
+            value = float(np.mean(terms))
+            return value, value
+
+        report = {'objective': objective, 'spectra_used': [int(c) for c in cols], 'params': {}}
+        params = dict(self.params)
+        for name, bounds in self.params_bounds.items():
+            grid = self._candidates(params[name], bounds)
+            results = []
+            for v in grid:
+                trial = {**params, name: (int(v) if isinstance(params[name], (int, np.integer))
+                                          and not isinstance(params[name], bool) else float(v))}
+                results.append(loss(trial))
+            scores = np.array([r[0] for r in results])
+            best = int(np.nanargmin(scores))
+            value = grid[best]
+            params[name] = int(value) if isinstance(params[name], (int, np.integer)) and not isinstance(
+                params[name], bool) else float(value)
+            at_bound = best in (0, len(grid) - 1)
+            report['params'][name] = {
+                'value': params[name], 'grid': [float(g) for g in grid],
+                'loss': [float(r[1]) for r in results], 'at_bound': bool(at_bound)}
+            if at_bound:
+                warnings.warn(f"optimised {name} = {params[name]:g} lies at the bound {bounds} of its search "
+                              f"range; widen params_bounds['{name}'] if the optimum may lie beyond it")
+            if self.verbose:
+                print(f"Optimised {name} = {params[name]:g} ({objective}, {len(grid)} trials)")
+        self.optimize_params_report = report
+        return params
+
     def optimize_denoiser_params_grid_search(self, x, y, reference, denoising_method, verbose=0):
         """
         Optimize denoising parameters using a simple grid search.

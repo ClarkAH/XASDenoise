@@ -2,6 +2,33 @@
 
 All notable changes to this fork of XASDenoise are listed here.
 
+## [Unreleased] — Parameter optimisation from the noise in the data
+
+### New: noise-based objectives for `RegularDenoiser` parameter optimisation
+- **The problem:** the grid search minimised (mean squared difference to the noisy data) + `tv_lambda` x
+  (total variation) with a fixed `tv_lambda` = 1e-4, on the first spectrum only. The fidelity term alone
+  always prefers no smoothing, so the fixed weight decided the result: for a Butterworth filter it chose a
+  cutoff of 0.02–0.03 whatever the noise level (the same for a clean NiO K-edge scan and for the same scan
+  with 10x the noise), which flattened weak pre-edge peaks.
+- **The change:** `optimize_params_objective` selects the objective:
+  - `'cross_validation'`: every spectrum used is denoised and compared with a neighbouring spectrum (same
+    signal, independent noise). The mean squared difference is (distortion)^2 + (noise left) + a constant,
+    so its minimum is the best trade-off; no noise estimate is needed. Needs two or more spectra.
+  - `'discrepancy'`: the parameters whose residual matches the given noise (mean (residual/noise)^2 closest
+    to `optimize_params_discrepancy_target`, default 1). For a single spectrum; relies on correct errors.
+  - `'auto'`: cross-validation with two or more spectra, else discrepancy with noise, else `'tv'`.
+  - `'tv'`: the original objective, **still the default**, so existing code behaves as before.
+- The noise-based objectives search a geometric grid (`optimize_params_grid_num` values over
+  `params_bounds`), compute losses in the original units of the data, use up to
+  `optimize_params_max_spectra` (30) spectra spread over the series, warn when the optimum lies at a bound,
+  and store what they did in `optimize_params_report` (objective, spectra used, grid, losses, value).
+- **Checked** (`tests/test_optimizer.py`, the first tests of the package): the cutoff falls as the noise
+  rises; the error against the true signal at the chosen cutoff is within 25 % of the best over the grid
+  (in practice within a few %); the discrepancy objective gives chi^2 ~ 1; invalid uses raise clear errors.
+  On the NiO example (S04301) the chosen cutoffs are 0.063 (clean), 0.049 (3x noise) and 0.036 (10x noise),
+  against 0.020 for each with the old objective; rms error against the truth at 3x noise 0.32 sigma (old
+  objective: 2.9 sigma).
+
 ## [Unreleased] — Minimum-version requirements; PyTorch optional
 
 ### Changed: requirements are minimum versions instead of exact pins
